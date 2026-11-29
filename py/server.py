@@ -14,6 +14,7 @@ import json
 import math
 import os
 import secrets
+import signal
 import threading
 import time
 from pathlib import Path
@@ -516,6 +517,8 @@ async def main():
 
 
 if __name__ == "__main__":
+    # In a container this is process 1, which ignores a stop request by default: treat it like Ctrl+C.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
