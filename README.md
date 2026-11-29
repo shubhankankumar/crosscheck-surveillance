@@ -20,7 +20,7 @@ traffic + attacks ─► claims (ADS-B) ─────────────�
 |---|---|
 | Position error, raw radar → tracked | 617 m → **137 m** (4.5× better) |
 | Visible aircraft held by a confirmed track | **99.1%** |
-| Tracker latency per radar scan | mean **0.7 ms**, p99 1.7 ms |
+| Tracker latency per radar scan | mean **0.28 ms**, p99 0.69 ms |
 | Time to confirm a new aircraft | 4.1 s |
 
 | Spoof detection | |
@@ -127,6 +127,23 @@ the server re-centres the whole pipeline. `?region=`, `?view=alerts` and `?sel=<
   and false alarms, and clicking one replays it from 20 s before.
 - **World dots** (live mode, OpenSky login): every airborne plane on Earth as a faint dot, refreshed
   every 90 s (4 credits each, fits the 4,000/day budget). Display only, never tracked.
+
+## Hardening and speed
+- **Only this page can use the live feed.** The WebSocket checks the browser's `Origin`, so another
+  website open in the same browser cannot read the air picture or switch regions; messages over 4 KB
+  are refused and at most 32 viewers connect. The page is served with a Content-Security-Policy, and
+  the map library loads only if its hash matches the pinned release (Subresource Integrity).
+  Viewing from another machine needs `--host <that address>`, which is then allowed too.
+- **Network data is untrusted.** Every aircraft from adsb.fi, OpenSky or a recording is checked
+  (numbers, ranges, timestamps) before it reaches the tracker; a malformed one is dropped, not the
+  snapshot, and if a scan ever fails the pipeline restarts itself in 2 s instead of the server dying.
+- **Upstream politeness is enforced in code:** adsb.fi at most 1 request per 1.1 s and the OpenSky
+  fallback at most one per 10 s, however fast regions are switched.
+- **Long runs stay flat:** planes silent for 10 minutes are forgotten, in the server and the page.
+- **Speed** at 300 aircraft per scan: 569 ms → 47 ms for the whole pipeline (tracker 30 → 6 ms by
+  computing each track's gate once per scan, not once per detection; trust engine 505 → 17 ms by
+  scoring all claim-track pairs as one array). Results are unchanged: the tracker's output is
+  byte-identical and `evaluate.py` reports the same catches, errors and false alarms.
 
 ## Limitations (honest)
 - Radars are simulated; flat-scan timing, no terrain masking or radar horizon.
