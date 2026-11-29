@@ -6,7 +6,8 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {
   view: params.get("view") === "alerts" ? "alerts" : "all", sel: params.get("sel"), region: params.get("region"),
-  regions: [], frame: null, world: [], hist: new Map(), connected: false, ws: null,
+  regions: [], frame: null, world: [], hist: new Map(),
+  buf: [], at: null, playing: false, events: [], seenEvents: new Set(),  // rewind: at = null means live connected: false, ws: null,
 };
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const css = getComputedStyle(document.documentElement);
@@ -132,7 +133,7 @@ function initMap() {
       map.on("mouseleave", "planes", () => { map.getCanvas().style.cursor = ""; });
       mapReady = true;
       drawWorld();
-      if (state.frame) drawMap(state.frame);
+      if (state.frame) drawMap(shown());
     });
   } catch (err) {
     console.error(err);
@@ -166,7 +167,7 @@ function drawMap(f) {
   const want = new Set();
   for (const a of f.aircraft) {
     const kind = kindOf(a);
-    if (kind !== "caught" && kind !== "false" && a.icao !== state.sel) continue;
+    if (!a.alert && a.icao !== state.sel) continue;  // flagged right now, or selected
     want.add(a.icao);
     let m = tags.get(a.icao);
     if (!m) {
@@ -235,7 +236,7 @@ function pickRegion(id) {
 
 // ---------- panel ----------
 function render() {
-  const f = state.frame;
+  const f = shown();
   const st = $("status");
   if (!state.connected) {
     st.dataset.state = f ? "error" : "connecting";
@@ -275,10 +276,101 @@ function render() {
     $("statement-text").textContent = "No planes reporting in this area yet.";
     $("statement-meta").textContent = "Live data arrives every few seconds; a simulation fills within a minute.";
   }
+  renderTime();
   renderDetail(f);
   renderLedger(f);
   drawMap(f);
 }
+
+// ---------- rewind ----------
+// The page keeps the last ten minutes of frames with their arrival times, so playback runs at the pace they came in.
+const BUF_SECONDS = 600, LEAD_IN = 20;
+const shown = () => (state.at == null ? state.frame : state.buf[state.at].f);
+let playTimer = null;
+
+function buffer(msg) {
+  state.buf.push({ f: msg, ms: performance.now() });
+  let drop = 0;
+  while (state.buf.length > 1 && msg.t - state.buf[drop].f.t > BUF_SECONDS) drop++;
+  if (drop) {
+    state.buf.splice(0, drop);
+    if (state.at != null) state.at = Math.max(0, state.at - drop);
+  }
+  state.events = state.events.filter((e) => e.t >= state.buf[0].f.t);
+  for (const a of msg.aircraft) {
+    const key = `${a.icao}@${a.alert_t}`;
+    if (!a.alert || a.alert_t == null || state.seenEvents.has(key)) continue;
+    state.seenEvents.add(key);
+    state.events.push({ t: a.alert_t, icao: a.icao, name: nameOf(a), kind: a.planted ? "caught" : "false" });
+  }
+}
+
+function resetTime() {
+  clearTimeout(playTimer);
+  Object.assign(state, { buf: [], at: null, playing: false, events: [], seenEvents: new Set() });
+}
+
+function goLive() {
+  clearTimeout(playTimer);
+  state.at = null;
+  state.playing = false;
+  render();
+}
+
+function seek(i, play) {
+  clearTimeout(playTimer);
+  state.at = Math.max(0, Math.min(i, state.buf.length - 1));
+  state.playing = play;
+  if (play) step();
+  render();
+}
+
+function step() {
+  // Show the next buffered frame after the same gap it originally arrived with; rejoin live at the end.
+  if (state.at == null || state.at >= state.buf.length - 1) return goLive();
+  const gap = state.buf[state.at + 1].ms - state.buf[state.at].ms;
+  playTimer = setTimeout(() => { state.at++; render(); step(); }, Math.min(gap, 3000));
+}
+
+function indexAt(t) {
+  const i = state.buf.findIndex((b) => b.f.t >= t);
+  return i < 0 ? state.buf.length - 1 : i;
+}
+
+function renderTime() {
+  const n = state.buf.length, live = state.at == null, i = live ? n - 1 : state.at;
+  const range = $("t-range");
+  range.max = Math.max(0, n - 1);
+  range.value = Math.max(0, i);
+  range.disabled = n < 2;
+  const behind = n ? state.frame.t - state.buf[Math.max(0, i)].f.t : 0;
+  const label = live ? "Live" : `${clock(behind)} behind live`;
+  $("t-label").textContent = label;
+  range.setAttribute("aria-valuetext", label);
+  $("t-play").textContent = live || state.playing ? "Pause" : "Play";
+  $("t-play").disabled = n < 2;
+  $("t-live").disabled = live;
+  $("timebar").dataset.live = String(live);
+  const t0 = n ? state.buf[0].f.t : 0, span = n > 1 ? state.buf[n - 1].f.t - t0 : 1;
+  $("t-ticks").replaceChildren(...state.events.map((e) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "time-tick";
+    b.dataset.kind = e.kind;
+    b.style.left = `${((e.t - t0) / span) * 100}%`;
+    b.setAttribute("aria-label", `${e.kind === "caught" ? "Catch" : "False alarm"}: ${e.name}, ${clock(state.frame.t - e.t)} ago. Replay it.`);
+    b.title = `${e.kind === "caught" ? "Caught" : "False alarm on"} ${e.name}`;
+    b.addEventListener("click", () => { state.sel = e.icao; setUrl(); seek(indexAt(e.t - LEAD_IN), true); });
+    return b;
+  }));
+}
+
+$("t-range").addEventListener("input", (e) => seek(Number(e.target.value), false));
+$("t-play").addEventListener("click", () => {
+  if (state.at == null) return seek(state.buf.length - 1, false);  // pause on the current moment
+  if (state.playing) { clearTimeout(playTimer); state.playing = false; render(); } else seek(state.at, true);
+});
+$("t-live").addEventListener("click", goLive);
 
 // ---------- why: the selected plane ----------
 const HIST_MAX = 400;  // about ten minutes of sweeps per plane
@@ -317,7 +409,7 @@ function renderDetail(f) {
   $("d-trust").textContent = a.trust == null ? "Not checked" : `${Math.round(a.trust * 100)}%`;
   $("d-gap").textContent = a.gap == null ? "None in range" : dist(a.gap);
   $("d-level").textContent = level(a.alt);
-  drawSpark(state.hist.get(a.icao) || [], f.t);
+  drawSpark((state.hist.get(a.icao) || []).filter((p) => p[0] <= f.t), f.t);
 }
 
 // One series, so no legend: the caption names it. The dashed line is the alarm level.
@@ -435,7 +527,7 @@ function renderLedger(f) {
 function select(icao, fromMap) {
   state.sel = state.sel === icao && !fromMap ? null : icao;
   setUrl();
-  const a = state.frame && state.frame.aircraft.find((x) => x.icao === state.sel);
+  const a = shown() && shown().aircraft.find((x) => x.icao === state.sel);
   if (a && mapReady) map.easeTo({ center: [a.lon, a.lat], zoom: Math.max(map.getZoom(), 8), duration: reduceMotion ? 0 : 900 });
   render();
 }
@@ -474,9 +566,14 @@ function connect() {
       if (state.region && msg.regions.some((r) => r.id === state.region)) ws.send(JSON.stringify({ region: state.region }));
       return render();
     }
-    if (state.frame && msg.region && state.frame.region && msg.region.id !== state.frame.region.id) { state.sel = null; state.hist.clear(); }
+    if (state.frame && msg.region && state.frame.region && msg.region.id !== state.frame.region.id) {
+      state.sel = null;
+      state.hist.clear();
+      resetTime();
+    }
     state.frame = msg;
     remember(msg);
+    buffer(msg);
     if (msg.region && msg.region.id && !state.region) { state.region = msg.region.id; setUrl(); }
     render();
   };

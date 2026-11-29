@@ -39,6 +39,15 @@
         <li><span class="key key--false" aria-hidden="true"></span>False alarm</li>
         <li><span class="key key--track" aria-hidden="true"></span>Radar sees something here</li>
       </ul>
+      <div class="timebar" id="timebar" role="group" aria-label="Rewind">
+        <button type="button" class="time-btn" id="t-play">Pause</button>
+        <div class="time-track">
+          <input type="range" id="t-range" min="0" max="0" value="0" step="1" aria-label="Moment shown" disabled>
+          <div class="time-ticks" id="t-ticks"></div>
+        </div>
+        <p class="time-label" id="t-label" aria-live="off">Live</p>
+        <button type="button" class="time-btn" id="t-live" disabled>Go live</button>
+      </div>
     </section>
 
     <aside class="panel" aria-label="Aircraft check">
