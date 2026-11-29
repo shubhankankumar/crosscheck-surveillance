@@ -98,7 +98,7 @@ class Identity:
 
     @property
     def trust(self):
-        return 1 / (1 + np.exp(-self.score))
+        return 1 / (1 + math.exp(-self.score))
 
 
 class TrustEngine:
@@ -106,42 +106,53 @@ class TrustEngine:
         self.radars = radars
         self.ids = {}
         self.owned = {}  # track id -> (last time a trusted identity matched it, that identity)
+        self._rpos = np.array([r.pos for r in radars]).reshape(-1, 3)
+        self._rlim = np.array([r.max_range * 0.95 for r in radars])
 
     def covered(self, p):
-        return any(np.linalg.norm(p - r.pos) < r.max_range * 0.95 for r in self.radars)
+        """True per point (N,3) inside any radar's cover; a single point (3,) gives one bool."""
+        p = np.asarray(p, float)
+        inside = (np.linalg.norm(np.atleast_2d(p)[:, None, :] - self._rpos, axis=2) < self._rlim).any(axis=1)
+        return bool(inside[0]) if p.ndim == 1 else inside
+
+    def forget(self, before):
+        """Drop identities and track ownerships not heard from since `before`, so a long live run stays small."""
+        self.ids = {k: s for k, s in self.ids.items() if not s.last_t < before}
+        self.owned = {k: o for k, o in self.owned.items() if o[0] >= before}
 
     def process(self, claims, tracks):
         """claims: list of scenario.Claim (any icao, recent); tracks: latest tracker output."""
         conf = [tr for tr in tracks if tr["confirmed"]]
-        cov_ok = [c for c in claims if self.covered(c.pos)]
+        cov_ok = [c for c, ok in zip(claims, self.covered([c.pos for c in claims]) if claims else []) if ok]
         for c in claims:
             self._kinematics(c)
 
         # One-to-one claim<->track assignment, so a ghost cannot borrow a real aircraft's track.
-        d2 = np.full((len(cov_ok), len(conf)), 1e6)
-        res = np.zeros((len(cov_ok), len(conf), 5))
-        for i, c in enumerate(cov_ok):
-            for j, tr in enumerate(conf):
-                dt = c.t - tr["t"]
-                pred = tr["pos"] + tr["vel"] * dt
-                S = tr["cov"] + ADSB_COV + np.eye(3) * (15.0 * dt) ** 2  # coasting uncertainty
-                diff = c.pos - pred
-                d2[i, j] = diff @ np.linalg.solve(S, diff)
-                res[i, j] = (*diff[:2], S[0, 0], S[0, 1], S[1, 1])
+        # Every claim-track pair at once: the normalised distance d2 = diff' S^-1 diff, batched.
         matched = {}
-        if d2.size:
+        if cov_ok and conf:
+            dt = np.array([c.t for c in cov_ok])[:, None] - np.array([tr["t"] for tr in conf])  # (n, m)
+            pred = np.array([tr["pos"] for tr in conf]) + np.array([tr["vel"] for tr in conf]) * dt[..., None]
+            diff = np.array([c.pos for c in cov_ok])[:, None, :] - pred                              # (n, m, 3)
+            S = (np.array([tr["cov"] for tr in conf]) + ADSB_COV
+                 + np.eye(3) * ((15.0 * dt) ** 2)[..., None, None])                                 # coasting uncertainty
+            d2 = np.einsum("nmk,nmk->nm", diff, np.linalg.solve(S, diff[..., None])[..., 0])
             # Out-of-gate pairs all cost the same, so a far-off pairing can never push out a real in-gate match.
-            for i, j in zip(*linear_sum_assignment(np.where(d2 < GATE, d2, 1e6))):
-                if d2[i, j] < GATE:
-                    matched[i] = (d2[i, j], j)
+            # Claims and tracks with no in-gate partner cannot change the in-gate matching: leave them out.
+            gate = d2 < GATE
+            rows, cols = np.flatnonzero(gate.any(axis=1)), np.flatnonzero(gate.any(axis=0))
+            for i, j in zip(*linear_sum_assignment(np.where(gate, d2, 1e6)[np.ix_(rows, cols)])):
+                i, j = int(rows[i]), int(cols[j])
+                if gate[i, j]:
+                    matched[i] = (d2[i, j], j, (*diff[i, j, :2], S[i, j, 0, 0], S[i, j, 0, 1], S[i, j, 1, 1]))
 
         for i, c in enumerate(cov_ok):
             st = self.ids.setdefault(c.icao, Identity())
-            if np.isnan(st.first_covered):
+            if math.isnan(st.first_covered):
                 st.first_covered = c.t
             if i in matched:
-                d2m, j = matched[i]
-                st.res = (st.res + [res[i, j]])[-BIAS_N:]
+                d2m, j, res = matched[i]
+                st.res = (st.res + [res])[-BIAS_N:]
                 self._bias(st)
                 st.score += LLR_BIAS if st.bias_d2 > BIAS_GATE else llr_match(d2m)
                 if st.trust > 0.5:
@@ -150,7 +161,7 @@ class TrustEngine:
                 st.score += LLR_MISS
             st.score = float(np.clip(st.score, -SCORE_LIM, SCORE_LIM))
             if st.trust < ALERT_BELOW:
-                if np.isnan(st.alert_t):
+                if math.isnan(st.alert_t):
                     st.alert_t = c.t
                 if st.teleports >= 2:
                     st.kind = "clone"
@@ -169,10 +180,11 @@ class TrustEngine:
     def _bias(st):
         if len(st.res) < BIAS_N:
             return
-        r = np.array(st.res)
-        m = r[:, :2].mean(axis=0)
-        C = np.array([[r[:, 2].sum(), r[:, 3].sum()], [r[:, 3].sum(), r[:, 4].sum()]]) / BIAS_N ** 2 * BIAS_INFLATE
-        st.bias_d2, st.bias_m = float(m @ np.linalg.solve(C, m)), float(np.hypot(*m))
+        # Mean residual m and its covariance C = sum(S) / N^2; m' C^-1 m written out for 2x2 (runs per report).
+        mx, my, a, b, c = (sum(col) for col in zip(*st.res))
+        mx, my, k = mx / BIAS_N, my / BIAS_N, BIAS_INFLATE / BIAS_N ** 2
+        a, b, c = a * k, b * k, c * k
+        st.bias_d2, st.bias_m = float((c * mx * mx - 2 * b * mx * my + a * my * my) / (a * c - b * b)), math.hypot(mx, my)
 
     def _kinematics(self, c):
         st = self.ids.setdefault(c.icao, Identity())
@@ -184,7 +196,7 @@ class TrustEngine:
 
     def verdicts(self):
         # Never inside radar cover = never checked: no score, not the honest-traffic prior.
-        return {icao: {"trust": None if np.isnan(s.first_covered) else round(s.trust, 3), "alert": s.kind or None,
+        return {icao: {"trust": None if math.isnan(s.first_covered) else round(s.trust, 3), "alert": s.kind or None,
                        "bias_m": round(s.bias_m) if len(s.res) >= BIAS_N else None,
-                       "alert_t": None if np.isnan(s.alert_t) else s.alert_t}
+                       "alert_t": None if math.isnan(s.alert_t) else s.alert_t}
                 for icao, s in self.ids.items()}

@@ -48,32 +48,36 @@ def fly(icao, rng, t0, duration, area):
     hdg = np.arctan2(-start[1], -start[0]) + rng.uniform(-0.6, 0.6)  # roughly inbound
     spd, alt, vz = rng.uniform(110, 250), rng.uniform(2e3, 12e3), 0.0
     n = int(duration)
-    pos, vel = np.zeros((n, 3)), np.zeros((n, 3))
-    p = np.array([start[0], start[1], alt])
-    k = 0
-    while k < n:
+    pos, vel = [], []
+    px, py, pz = start[0], start[1], alt  # plain numbers, not tiny arrays: same arithmetic, several times faster
+    while len(pos) < n:
         leg = int(rng.uniform(30, 120))
         kind = rng.choice(["straight", "turn", "climb"], p=[0.55, 0.33, 0.12])
         omega = rng.choice([-1, 1]) * np.radians(rng.uniform(1.5, 3.0)) if kind == "turn" else 0.0
         vz = rng.choice([-1, 1]) * rng.uniform(5, 15) if kind == "climb" else 0.0
-        for _ in range(min(leg, n - k)):
+        for _ in range(min(leg, n - len(pos))):
             hdg += omega
-            if not 1e3 < p[2] + vz < 13e3:
+            if not 1e3 < pz + vz < 13e3:
                 vz = 0.0
-            v = np.array([spd * np.cos(hdg), spd * np.sin(hdg), vz])
-            p = p + v
-            pos[k], vel[k] = p, v
-            k += 1
-    return Aircraft(icao, t0 + np.arange(n, dtype=float), pos, vel)
+            vx, vy = spd * np.cos(hdg), spd * np.sin(hdg)
+            px, py, pz = px + vx, py + vy, pz + vz
+            pos.append((px, py, pz))
+            vel.append((vx, vy, vz))
+    return Aircraft(icao, t0 + np.arange(n, dtype=float), np.array(pos, float).reshape(-1, 3),
+                    np.array(vel, float).reshape(-1, 3))
 
 
 def broadcasts(ac, rng, label="genuine", onset=np.inf, icao=None):
     """ADS-B claims for a trajectory, with GPS noise and jittered timing."""
-    out, t = [], ac.t[0] + rng.uniform(0, CLAIM_PERIOD)
-    while t <= ac.t[-1]:
-        out.append(Claim(t, icao or ac.icao, ac.at(t) + rng.normal(0, GPS_SIGMA), label, onset))
+    ts, noise, t = [], [], ac.t[0] + rng.uniform(0, CLAIM_PERIOD)
+    while t <= ac.t[-1]:  # random draws stay in the original order; positions are then interpolated in one go
+        ts.append(t)
+        noise.append(rng.normal(0, GPS_SIGMA))
         t += CLAIM_PERIOD + rng.uniform(-0.5, 0.5)
-    return out
+    if not ts:
+        return []
+    pos = np.stack([np.interp(ts, ac.t, ac.pos[:, k]) for k in range(3)], axis=-1) + noise
+    return [Claim(t, icao or ac.icao, p, label, onset) for t, p in zip(ts, pos)]
 
 
 def make_scenario(n_aircraft=40, duration=900.0, n_ghost=3, n_offset=3, n_clone=2, area=150e3, seed=0):

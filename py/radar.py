@@ -69,20 +69,19 @@ class TrackerProcess:
     def scan(self, radar_id, t, dets):
         self.p.stdin.write("".join(f"D {r:.3f} {a:.7f} {e:.7f}\n" for r, a, e in dets) + f"E {radar_id} {t:.3f}\n")
         self.p.stdin.flush()
-        tracks = []
+        rows = []
         while True:
             line = self.p.stdout.readline()
             if not line:
                 raise RuntimeError("tracker process exited unexpectedly")
-            f = line.split()
-            if f[0] == "F":
-                return tracks, int(f[3])
-            v = list(map(float, f[1:]))
-            pxx, pxy, pxz, pyy, pyz, pzz = v[9:15]
-            tracks.append({"id": int(v[1]), "confirmed": v[2] == 1, "t": v[0],
-                           "pos": np.array(v[3:6]), "vel": np.array(v[6:9]),
-                           "cov": np.array([[pxx, pxy, pxz], [pxy, pyy, pyz], [pxz, pyz, pzz]]),
-                           "mu": np.array(v[15:18])})
+            if line[0] == "F":
+                break
+            rows.append(line[2:])
+        # One numeric parse for the whole sweep: T t id status x y z vx vy vz pxx pxy pxz pyy pyz pzz mu*3
+        v = np.array(" ".join(rows).split(), float).reshape(-1, 18)
+        cov = v[:, [9, 10, 11, 10, 12, 13, 11, 13, 14]].reshape(-1, 3, 3)
+        return [{"id": int(r[1]), "confirmed": r[2] == 1, "t": float(r[0]), "pos": r[3:6], "vel": r[6:9],
+                 "cov": c, "mu": r[15:18]} for r, c in zip(v, cov)], int(line.split()[3])
 
     def close(self):
         if self.p.poll() is None:
