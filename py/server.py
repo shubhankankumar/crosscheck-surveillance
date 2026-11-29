@@ -12,6 +12,7 @@ import functools
 import http.server
 import json
 import os
+import secrets
 import threading
 import time
 from pathlib import Path
@@ -22,8 +23,9 @@ from websockets.asyncio.server import broadcast, serve
 
 from evaluate import default_radars
 from geo import LocalFrame
+from exam import Exam
 from radar import TrackerProcess
-from scenario import Claim, broadcasts, fly, make_scenario
+from scenario import Claim, make_scenario
 from trust import TrustEngine
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -57,12 +59,12 @@ def load_env(path=ROOT / ".env"):
 
 
 class SimSource:
-    """Synthetic scenario (evaluate.py's traffic + attacks), played at `speed`x real time."""
+    """Synthetic traffic, played at `speed`x real time. Fakes come from the exam, like in live mode."""
 
     name = "Simulation"
 
     def __init__(self, seed, speed):
-        self.sc = make_scenario(n_aircraft=100, duration=3600.0, n_ghost=6, n_offset=6, n_clone=4, seed=seed)
+        self.sc = make_scenario(n_aircraft=100, duration=3600.0, n_ghost=0, n_offset=0, n_clone=0, seed=seed)
         self.speed, self.ci, self.start = speed, 0, time.monotonic()
         self.callsigns = {}
 
@@ -85,15 +87,11 @@ class LiveSource:
     """Live adsb.fi aircraft (OpenSky as fallback), recorded to JSONL; or a recording replayed at its own pace.
     Truth for the simulated radars = each aircraft's last report extrapolated along its velocity."""
 
-    def __init__(self, frame, lat, lon, interval, replay=None, attacks=False, seed=0):
+    def __init__(self, frame, lat, lon, interval, replay=None, attacks=False):
         self.name = ("Replay" if replay else "Live") + (" with planted fakes" if attacks else "")
         self.frame, self.lat, self.lon, self.interval = frame, lat, lon, interval
         self.state, self.callsigns, self.pending = {}, {}, []
         self.t0 = None
-        self.rng = np.random.default_rng(seed)
-        self.attacks = attacks
-        self.injected = []           # scenario.Claim lists for ghost aircraft
-        self.victim, self.victim_onset = None, None
         if replay:
             self.snaps = [json.loads(l) for l in Path(replay).read_text().splitlines() if l.strip()]
             self.rec = None
@@ -180,23 +178,7 @@ class LiveSource:
             v = np.array([spd * np.sin(h), spd * np.cos(h), vr or 0.0])
             self.state[icao] = (t, p, v)
             self.callsigns[icao] = (cs or "").strip()
-            claim = Claim(t, icao, p.copy())
-            if self.attacks:
-                self._attack(claim, t)
-            self.pending.append(claim)
-
-    def _attack(self, claim, t):
-        """Inject demo attacks into the live claim stream (real radar truth is untouched)."""
-        if not self.injected and t > 60:
-            ghost = fly("GH0571", self.rng, t, 900, 120e3)
-            self.injected = broadcasts(ghost, self.rng, "ghost", t)
-            self.callsigns["GH0571"] = "GHOST01"
-        if self.victim is None and t > 90:
-            self.victim, self.victim_onset = claim.icao, t
-        if claim.icao == self.victim:
-            frac = min(1.0, (t - self.victim_onset) / 120.0)
-            claim.pos = claim.pos + frac * np.array([3e3, 2e3, 0])
-            claim.label = "offset"
+            self.pending.append(Claim(t, icao, p.copy()))
 
     def truth(self, t):
         pts = [p + v * (t - t0) for t0, p, v in self.state.values() if t - t0 < 60]
@@ -204,8 +186,6 @@ class LiveSource:
 
     def claims_until(self, t):
         out, self.pending = [c for c in self.pending if c.t <= t], [c for c in self.pending if c.t > t]
-        while self.injected and self.injected[0].t <= t:
-            out.append(self.injected.pop(0))
         return out
 
 
@@ -253,10 +233,10 @@ def serve_static(port):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
 
-def frame_msg(t, frame, radars, tracks, trust, src, latency, last_claim, planted, region):
+def frame_msg(t, frame, radars, tracks, verdicts, src, latency, last_claim, planted, region, exam, card):
     conf = [tr for tr in tracks if tr["confirmed"]]
     msg = {"t": round(t, 1), "source": src.name, "region": region, "radars": [], "tracks": [], "aircraft": [],
-           "latency_us": latency}
+           "latency_us": latency, "exam": card}
     for r in radars:
         la, lo, _ = frame.to_lla(r.pos)
         msg["radars"].append({"id": r.id, "lat": float(la), "lon": float(lo), "range": r.max_range})
@@ -269,15 +249,15 @@ def frame_msg(t, frame, radars, tracks, trust, src, latency, last_claim, planted
                 "spd": round(float(np.hypot(v[0], v[1]))), "hdg": round(float(np.degrees(np.arctan2(v[0], v[1])) % 360)),
                 "vz": round(float(v[2]), 1), "sigma": round(float(np.sqrt((tr["cov"][0, 0] + tr["cov"][1, 1]) / 2))),
                 "mode": ["straight", "left", "right"][int(np.argmax(tr["mu"]))]})
-    v = trust.verdicts()
     for icao, (ct, pos, hdg) in last_claim.items():
         if t - ct > 30:
             continue
         la, lo, al = frame.to_lla(pos)
-        vd = v.get(icao, {"trust": None, "alert": None, "alert_t": None})
+        vd = verdicts.get(icao, {"trust": None, "alert": None, "alert_t": None})
         msg["aircraft"].append({"icao": icao, "cs": src.callsigns.get(icao, ""), "lat": round(float(la), 5),
                                 "lon": round(float(lo), 5), "alt": round(float(al)), "hdg": hdg,
                                 "planted": planted.get(icao),  # answer key: which fakes we planted
+                                "test": exam.status(icao) if exam else None,  # active | caught | missed
                                 "trust": vd["trust"], "alert": vd["alert"],
                                 "alert_t": vd["alert_t"] if vd["alert"] else None})
     return json.dumps(msg)
@@ -331,13 +311,16 @@ async def run_region(a, rid, want, radars, clients):
         region = {"id": rid, "name": name, "lat": lat, "lon": lon}
     frame = LocalFrame(lat, lon, 0.0)
     task = None
+    seed = a.seed if a.seed is not None else secrets.randbelow(10**6)  # a fresh exam every run
     if a.source == "sim":
-        src = SimSource(a.seed, a.speed)
+        src = SimSource(seed, a.speed)
     else:
-        src = LiveSource(frame, lat, lon, a.interval, a.file if a.source == "replay" else None, a.attacks, a.seed)
+        src = LiveSource(frame, lat, lon, a.interval, a.file if a.source == "replay" else None, a.attacks)
         task = asyncio.create_task(src.run())
-    trust, rng, last_claim, planted = TrustEngine(radars), np.random.default_rng(a.seed), {}, {}
-    print(f"watching {region['name']}")
+    trust, rng, last_claim, planted = TrustEngine(radars), np.random.default_rng(seed), {}, {}
+    exam = Exam(trust.covered, np.random.default_rng(seed + 1), src.callsigns) if a.source == "sim" or a.attacks else None
+    card = None
+    print(f"watching {region['name']}" + (f", exam seed {seed} (rerun it with --seed {seed})" if exam else ""))
     nxt = {r.id: r.phase for r in radars}
     try:
         with TrackerProcess(radars) as tp:
@@ -349,10 +332,15 @@ async def run_region(a, rid, want, radars, clients):
                 dets, _ = r.scan(src.truth(t), rng)
                 tracks, us = tp.scan(r.id, t, dets)
                 claims = src.claims_until(t)
+                if exam:
+                    claims = exam.apply(claims, t)
                 remember(claims, last_claim, planted)
                 trust.process(claims, tracks)
+                v = trust.verdicts()
+                if exam:
+                    card = dict(exam.score(t, v), seed=seed)
                 if clients:
-                    broadcast(clients, frame_msg(t, frame, radars, tracks, trust, src, us, last_claim, planted, region))
+                    broadcast(clients, frame_msg(t, frame, radars, tracks, v, src, us, last_claim, planted, region, exam, card))
     finally:
         if task:
             task.cancel()
@@ -366,9 +354,9 @@ async def main():
     ap.add_argument("--file", help="recording for --source replay")
     ap.add_argument("--region", choices=list(REGIONS), default="dc", help="starting region; viewers can switch")
     ap.add_argument("--interval", type=float, default=5.0, help="live poll period (s); adsb.fi allows 1 per second")
-    ap.add_argument("--attacks", action="store_true", help="plant ghost + drag-off fakes into live data")
+    ap.add_argument("--attacks", action="store_true", help="run the random exam (planted fakes) on live data")
     ap.add_argument("--speed", type=float, default=2.0, help="sim playback speed")
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, help="repeat an exam exactly (default: a new random one)")
     ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args()
     load_env()

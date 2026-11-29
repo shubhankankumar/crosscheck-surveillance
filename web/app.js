@@ -19,12 +19,16 @@ const STATEMENT = {
 
 // One verdict per aircraft. `planted` is the answer key, never seen by the detector.
 function kindOf(a) {
-  if (a.planted) return a.alert ? "caught" : "planted";
+  if (a.planted) return a.alert || a.test === "caught" ? "caught" : a.test === "missed" ? "missed" : "planted";
   if (a.alert) return "false";
   return a.trust != null && a.trust > 0.9 ? "verified" : "unconfirmed";  // 0.9 is the prior: not yet matched
 }
-const VERDICT = { caught: "Caught fake", planted: "Planted, checking", false: "False alarm", verified: "Verified", unconfirmed: "Unconfirmed" };
-const RANK = { caught: 4, false: 3, planted: 2, unconfirmed: 1, verified: 0 };
+const VERDICT = { caught: "Caught fake", missed: "Missed fake", planted: "Planted, checking", false: "False alarm", verified: "Verified", unconfirmed: "Unconfirmed" };
+const RANK = { caught: 5, missed: 4, false: 3, planted: 2, unconfirmed: 1, verified: 0 };
+const dist = (m) => (m < 1000 ? `${m} m` : `${(m / 1000).toFixed(1)} km`);
+const LIE = { ghost: (m) => `fake plane ${dist(m)} beside a real one`, offset: (m) => `dragged ${dist(m)} off course`,
+              clone: (m) => `copied ${dist(m)} away` };
+const CALLED = { ghost: "a fake plane", offset: "dragged", clone: "copied" };
 const nameOf = (a) => a.cs || a.icao.toUpperCase();
 const level = (m) => `FL ${String(Math.max(0, Math.round((m * 3.28084) / 100))).padStart(3, "0")}`;
 const clock = (t) => `${Math.floor(t / 60)} min ${String(Math.floor(t % 60)).padStart(2, "0")} s`;
@@ -111,12 +115,12 @@ function initMap() {
         "icon-size": ["interpolate", ["linear"], ["zoom"], 5, ["case", ["get", "big"], 0.75, 0.5], 10, ["case", ["get", "big"], 1.2, 0.9]],
         "symbol-sort-key": ["get", "rank"],
       }, paint: {
-        "icon-color": by(["verified", col["--color-ink"], "caught", col["--color-error"], "planted", col["--color-paper-3"],
+        "icon-color": by(["verified", col["--color-ink"], "caught", col["--color-error"], "planted", col["--color-paper-3"], "missed", col["--color-paper-3"],
                           "false", col["--color-accent-2"]]),
         "icon-opacity": ["case", ["==", ["get", "kind"], "unconfirmed"], 0.6, 1],
-        "icon-halo-color": by(["caught", col["--color-paper-3"], "planted", col["--color-error"], "false", col["--color-ink"],
+        "icon-halo-color": by(["caught", col["--color-paper-3"], "planted", col["--color-error"], "missed", col["--color-error"], "false", col["--color-ink"],
                                "verified", col["--color-paper-3"]]),
-        "icon-halo-width": ["case", ["==", ["get", "kind"], "planted"], 3, 1.5],
+        "icon-halo-width": ["case", ["in", ["get", "kind"], ["literal", ["planted", "missed"]]], 3, 1.5],
       } });
       map.on("click", "planes", (e) => select(e.features[0].properties.icao, true));
       map.on("mouseenter", "planes", () => { map.getCanvas().style.cursor = "pointer"; });
@@ -237,14 +241,16 @@ function render() {
   $("clock").textContent = clock(f.t);
   $("latency").textContent = `${(f.latency_us / 1000).toFixed(2)} ms`;
   $("credit").hidden = f.source === "Simulation";
-  const n = { caught: 0, planted: 0, false: 0, verified: 0, unconfirmed: 0 };
+  const n = { caught: 0, missed: 0, planted: 0, false: 0, verified: 0, unconfirmed: 0 };
   for (const a of f.aircraft) n[kindOf(a)]++;
-  const plantedAll = n.caught + n.planted;
+  const plantedAll = n.caught + n.planted + n.missed;
   $("s-reported").textContent = f.aircraft.length;
   $("s-verified").textContent = n.verified;
   $("s-planted").innerHTML = plantedAll ? `${n.caught}<small> of ${plantedAll} caught</small>` : "0";
   $("s-unconfirmed").textContent = n.unconfirmed;
   $("scoreline").textContent = `False alarms: ${n.false}`;
+  $("scoreline").hidden = !!f.exam;
+  renderExam(f.exam);
 
   const flagged = f.aircraft.filter((a) => a.alert);
   if (flagged.length) {
@@ -262,6 +268,34 @@ function render() {
   }
   renderLedger(f);
   drawMap(f);
+}
+
+function renderExam(x) {
+  $("exam").hidden = !x;
+  if (!x) return;
+  const judged = x.caught + x.missed;
+  $("exam-seed").textContent = `Round ${x.round}, test no. ${x.seed}`;
+  $("x-caught").innerHTML = judged ? `${x.caught}<small> of ${judged}</small>` : "0";
+  $("x-missed").textContent = x.missed;
+  $("x-median").textContent = x.median_s == null ? "None yet" : `${x.median_s} s`;
+  $("x-false").innerHTML = x.checked ? `${(100 * x.false / x.checked).toFixed(1)}%<small>${x.false} of ${x.checked}</small>` : "0";
+  $("exam-log").replaceChildren(...(x.log.length ? x.log.map((e) => {
+    const li = document.createElement("li");
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "exam-row";
+    b.dataset.status = e.status;
+    const result = e.status === "caught"
+      ? `Caught in ${e.after} s` + (e.called !== e.kind ? `, called it ${CALLED[e.called]}` : "")
+      : e.status === "missed" ? "Missed" : "Running";
+    b.innerHTML = `<span class="exam-name"></span><span class="exam-lie"></span><span class="exam-result"></span>`;
+    b.querySelector(".exam-name").textContent = e.cs || e.icao.toUpperCase();  // network text: never innerHTML
+    b.querySelector(".exam-lie").textContent = LIE[e.kind](e.size);
+    b.querySelector(".exam-result").textContent = result;
+    b.addEventListener("click", () => select(e.icao, true));
+    li.append(b);
+    return li;
+  }) : [Object.assign(document.createElement("li"), { className: "exam-empty", textContent: "First fakes go in within a few minutes." })]));
 }
 
 const SKELETON = $("ledger-state").innerHTML;

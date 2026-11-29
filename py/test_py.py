@@ -124,6 +124,51 @@ def test_world_dots_keep_only_airborne_positions():
     assert world_dots(st) == [[1.23, 5.68]] and world_dots(None) == []
 
 
+def test_exam_plants_random_fakes_and_marks_honestly():
+    from exam import Exam, PER_ROUND, SIZE
+    from scenario import Claim
+    names = {}
+    ex = Exam(lambda p: True, np.random.default_rng(3), names)
+    real = {f"R{i}": np.array([i * 1e3, 0.0, 9e3]) for i in range(30)}
+    out_all = []
+    for k in range(120):  # 10 minutes of 5 s broadcasts
+        t = 5.0 * k
+        out = ex.apply([Claim(t, ic, p.copy()) for ic, p in real.items()], t)
+        assert sum(c.label in ("genuine", "offset") for c in out) == 30  # real planes never dropped
+        out_all += out
+    assert PER_ROUND[0] <= len(ex.attacks) + len(ex.queue) <= PER_ROUND[1]
+    for a in ex.attacks:
+        assert SIZE[a["kind"]][0] <= a["size"] <= SIZE[a["kind"]][1]
+        if a["kind"] == "offset":
+            moved = [np.linalg.norm(c.pos - real[c.icao]) for c in out_all if c.icao == a["host"] and c.label == "offset"]
+            assert moved and max(moved) <= a["size"] + 1e-6
+        if a["kind"] == "ghost":
+            assert names[a["icao"]].startswith("GHOST") and any(c.icao == a["icao"] for c in out_all)
+    # Marking: an alert after onset = caught; silence past the end = missed; an alert on a real plane = false alarm.
+    a0, a1 = ex.attacks[0], ex.attacks[1]
+    v = {a0["icao"]: {"trust": 0.1, "alert": "ghost", "alert_t": a0["onset"] + 12},
+         "R29": {"trust": 0.1, "alert": "offset", "alert_t": 5.0}, "R28": {"trust": 0.95, "alert": None, "alert_t": None}}
+    v = {k: x for k, x in v.items() if k not in {a["icao"] for a in ex.attacks[1:]}}
+    card = ex.score(a1["end"] + 31, v)
+    assert ex.status(a0["icao"]) == "caught" and a0["after"] == 12 and ex.status(a1["icao"]) == "missed"
+    assert card["caught"] >= 1 and card["missed"] >= 1 and card["planted"] == len(ex.attacks)
+    assert ("R29" in ex.false) == ("R29" not in {a["icao"] for a in ex.attacks})
+
+
+def test_frame_msg_builds_with_tracks_and_verdicts():
+    import json, types
+    from evaluate import default_radars
+    from geo import LocalFrame
+    from server import frame_msg
+    tr = {"id": 1, "confirmed": True, "pos": np.array([1e3, 2e3, 9e3]), "vel": np.array([200.0, 0, 0]),
+          "cov": np.eye(3) * 100, "mu": np.array([1.0, 0, 0])}
+    src = types.SimpleNamespace(name="Simulation", callsigns={"A": "TEST1"})
+    msg = json.loads(frame_msg(10.0, LocalFrame(38.85, -77.04, 0.0), default_radars(), [tr],
+                               {"A": {"trust": 0.95, "alert": None, "alert_t": None}}, src, 500,
+                               {"A": (9.0, np.array([1e3, 2e3, 9e3]), 90)}, {}, None, None, None))
+    assert len(msg["tracks"]) == 1 and msg["aircraft"][0]["cs"] == "TEST1" and msg["aircraft"][0]["trust"] == 0.95
+
+
 def test_drift_plant_moves_only_victim_after_onset():
     from drift_test import plant
     from scenario import make_scenario

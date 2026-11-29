@@ -55,6 +55,21 @@
       </dl>
       <p class="scoreline" id="scoreline"></p>
 
+      <section class="exam" id="exam" hidden aria-labelledby="exam-h">
+        <div class="exam-head">
+          <h2 id="exam-h">The test</h2>
+          <p class="exam-seed" id="exam-seed"></p>
+        </div>
+        <p class="exam-help">Every 10 minutes we plant 3 to 12 random fakes: random kind, plane, moment and size of the lie. The detector is never told.</p>
+        <dl class="exam-figs">
+          <div><dt>Caught</dt><dd id="x-caught"></dd></div>
+          <div><dt>Missed</dt><dd id="x-missed"></dd></div>
+          <div><dt>Time to catch</dt><dd id="x-median"></dd></div>
+          <div><dt>False alarms</dt><dd id="x-false"></dd></div>
+        </dl>
+        <ol class="exam-log" id="exam-log" aria-label="Planted fakes, newest first"></ol>
+      </section>
+
       <div class="ledger-head">
         <h2>Every aircraft</h2>
         <div class="toggle" role="group" aria-label="Show">
