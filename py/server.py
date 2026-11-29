@@ -303,12 +303,12 @@ async def world_forever(clients, last):
         await asyncio.sleep(wait)
 
 
-# Only our own files, the pinned map library, its CARTO map and Google Fonts; only the Hugging Face Space page may frame it.
+# Only our own files, the pinned map library, its CARTO map and Google Fonts; the page can never be framed.
 CSP = ("default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
        "style-src 'self' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
        "img-src 'self' data: blob: https://*.cartocdn.com; connect-src 'self' ws: wss: https://*.cartocdn.com; "
        "worker-src blob:; child-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; "
-       "frame-ancestors 'self' https://huggingface.co")
+       "frame-ancestors 'none'")
 
 
 # The page and the live feed share one port (free hosts give only one): a plain GET gets a file, /ws the feed.
@@ -537,8 +537,8 @@ async def main():
     # open in the same browser could otherwise read the feed and switch regions. A non-browser sends no Origin.
     hosts = {"localhost", "127.0.0.1", "[::1]"} | ({a.host} if a.host not in ("0.0.0.0", "::") else set())
     origins = [f"http://{h}:{a.port}" for h in sorted(hosts)]
-    if os.environ.get("SPACE_HOST"):  # set by Hugging Face Spaces to the public name, e.g. user-space.hf.space
-        origins.append(f"https://{os.environ['SPACE_HOST']}")
+    if os.environ.get("RENDER_EXTERNAL_HOSTNAME"):  # set by Render to the public name, e.g. crosscheck.onrender.com
+        origins.append(f"https://{os.environ['RENDER_EXTERNAL_HOSTNAME']}")
     asyncio.create_task(prune_forever())
     if a.source == "live" and os.environ.get("OPENSKY_CLIENT_ID"):
         asyncio.create_task(world_forever(clients, world))

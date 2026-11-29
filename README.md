@@ -1,14 +1,3 @@
----
-title: Crosscheck Surveillance
-emoji: ✈️
-colorFrom: blue
-colorTo: gray
-sdk: docker
-app_port: 8000
-pinned: false
-short_description: Radar tracks vs ADS-B broadcasts, flags spoofed aircraft
----
-
 # Multi-Sensor Air Surveillance with ADS-B Spoof Detection
 
 Aircraft broadcast their own positions (ADS-B), unauthenticated. This system does not trust
