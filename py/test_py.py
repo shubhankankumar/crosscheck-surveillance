@@ -103,6 +103,27 @@ def test_adsbfi_converts_to_opensky_units():
     assert gnd[8] is True and gnd[13] is None
 
 
+def test_clean_state_rejects_bad_network_data():
+    from server import clean_state
+    good = ["abc123", "TEST1 ", None, 995.0, 1000, -77.0, 38.9, 3000.0, False, 200.0, 90.0, 1.5, None, 3050.0]
+    assert clean_state(good, 1000.0) == ("abc123", "TEST1", 995.0, 38.9, -77.0, 3050.0, 200.0, 90.0, 1.5)
+    bad = {5: float("nan"), 6: 91.0, 9: "fast", 10: None, 13: 1e9, 3: 2000.0, 8: True, 1: "X" * 99}
+    for k, v in bad.items():
+        s = list(good)
+        s[k] = v
+        r = clean_state(s, 1000.0)
+        assert (r is None) != (k == 1) and (k != 1 or len(r[1]) == 16), (k, v)  # a long callsign is cut, not dropped
+    assert clean_state(good[:5], 1000.0) is None and clean_state(None, 1000.0) is None
+
+
+def test_trust_forgets_planes_long_gone():
+    eng = TrustEngine([Radar(1, np.zeros(3))])
+    eng.process([Claim(0.0, "OLD", np.array([1e3, 0, 9e3])), Claim(500.0, "NEW", np.array([2e3, 0, 9e3]))], [])
+    eng.forget(100.0)
+    assert set(eng.ids) == {"NEW"}
+    assert list(eng.covered(np.array([[0, 0, 9e3], [500e3, 0, 9e3]]))) == [True, False] and eng.covered(np.zeros(3))
+
+
 def test_remember_heading_and_sticky_answer_key():
     from server import remember
     last, planted = {}, {}

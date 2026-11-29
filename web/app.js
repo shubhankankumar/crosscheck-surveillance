@@ -7,7 +7,8 @@ const params = new URLSearchParams(location.search);
 const state = {
   view: params.get("view") === "alerts" ? "alerts" : "all", sel: params.get("sel"), region: params.get("region"),
   regions: [], frame: null, world: [], hist: new Map(),
-  buf: [], at: null, playing: false, events: [], seenEvents: new Set(),  // rewind: at = null means live connected: false, ws: null,
+  buf: [], at: null, playing: false, events: [], seenEvents: new Set(),  // rewind: at = null means live
+  connected: false, ws: null,
 };
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const css = getComputedStyle(document.documentElement);
@@ -150,15 +151,16 @@ function frameRegion(f) {
   const pts = f.radars.flatMap((r) => circle(r.lon, r.lat, r.range, 16));
   const b = pts.reduce((b, p) => b.extend(p), new maplibregl.LngLatBounds(pts[0], pts[0]));
   map.fitBounds(b, { padding: 32, duration: reduceMotion ? 0 : 1200 });
+  // Radar sites never move within a region: draw them once here, not on every sweep.
+  map.getSource("cover").setData(fc(f.radars.map((r) => ({ type: "Feature", properties: {},
+    geometry: { type: "Polygon", coordinates: [circle(r.lon, r.lat, r.range)] } }))));
+  map.getSource("radars").setData(fc(f.radars.map((r) => point(r.lon, r.lat, { id: r.id }))));
 }
 
 function drawMap(f) {
   if (!mapReady) return;
   frameRegion(f);
-  map.getSource("cover").setData(fc(f.radars.map((r) => ({ type: "Feature", properties: {},
-    geometry: { type: "Polygon", coordinates: [circle(r.lon, r.lat, r.range)] } }))));
-  map.getSource("radars").setData(fc(f.radars.map((r) => point(r.lon, r.lat, { id: r.id }))));
-  map.getSource("tracks").setData(fc(f.tracks.map((t) => point(t.lon, t.lat, {}))));
+  map.getSource("tracks").setData(fc(f.tracks.map(([lon, lat]) => point(lon, lat, {}))));
   map.getSource("planes").setData(fc(f.aircraft.map((a) => {
     const kind = kindOf(a);
     return point(a.lon, a.lat, { icao: a.icao, kind, hdg: a.hdg, rank: RANK[kind], big: RANK[kind] >= 2 || a.icao === state.sel });
@@ -382,6 +384,8 @@ function remember(f) {
     if (!h.length || h[h.length - 1][0] < f.t) h.push([f.t, a.trust]);
     if (h.length > HIST_MAX) h.shift();
   }
+  // A page left open for hours would otherwise keep every plane that ever flew past.
+  for (const [k, h] of state.hist) if (f.t - h[h.length - 1][0] > BUF_SECONDS) state.hist.delete(k);
 }
 
 function why(a, kind) {
@@ -572,7 +576,9 @@ function connect() {
       if (state.region && msg.regions.some((r) => r.id === state.region)) ws.send(JSON.stringify({ region: state.region }));
       return render();
     }
-    if (state.frame && msg.region && state.frame.region && msg.region.id !== state.frame.region.id) {
+    // A new region, or a fresh run of the same one (the clock starts again): old history no longer fits.
+    if (state.frame && msg.region && state.frame.region &&
+        (msg.region.id !== state.frame.region.id || msg.region.run !== state.frame.region.run)) {
       state.sel = null;
       state.hist.clear();
       resetTime();
@@ -581,7 +587,7 @@ function connect() {
     remember(msg);
     buffer(msg);
     if (msg.region && msg.region.id && !state.region) { state.region = msg.region.id; setUrl(); }
-    render();
+    if (!document.hidden) render();  // a background tab only keeps the history; it draws when shown again
   };
   ws.onclose = () => {
     state.connected = false;
@@ -591,5 +597,6 @@ function connect() {
   };
 }
 
+document.addEventListener("visibilitychange", () => { if (!document.hidden) render(); });
 initMap();
 connect();

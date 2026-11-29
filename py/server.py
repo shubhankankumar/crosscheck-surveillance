@@ -11,6 +11,7 @@ import asyncio
 import functools
 import http.server
 import json
+import math
 import os
 import secrets
 import threading
@@ -45,7 +46,38 @@ REGIONS = {
 KEEP_HOURS = 24  # live recordings older than this are deleted (rename one to keep it)
 # A whole-world OpenSky call costs 4 credits; 4000/day allows one every 86 s, so 90 s leaves room for fallbacks.
 WORLD_EVERY = 90
+MAX_VIEWERS = 32       # open page connections; each one costs a copy of every frame
+FORGET_AFTER = 600     # s without a report before a plane's memory is dropped
 _token = {"value": None, "exp": 0}
+_last_call, _call_lock = {}, threading.Lock()
+
+
+def throttle(name, gap):
+    """Keep calls to one upstream API at least `gap` s apart, however fast viewers switch regions (worker threads)."""
+    with _call_lock:
+        now = time.monotonic()
+        wait = _last_call.get(name, now - gap) + gap - now
+        _last_call[name] = now + max(0.0, wait)
+    if wait > 0:
+        time.sleep(wait)
+
+
+def clean_state(s, now):
+    """One OpenSky-format state (from the network or a recording) -> (icao, cs, tpos, lat, lon, alt, spd, trk, vr),
+    or None if it is on the ground, incomplete, not a number or impossible. Network data is untrusted: a single
+    NaN reaching the tracker would stop it."""
+    try:
+        if s[8]:
+            return None  # on the ground
+        icao, cs = str(s[0])[:16], str(s[1] or "").strip()[:16]
+        tpos, lon, lat, alt, spd, trk = (float(v) for v in (s[3], s[5], s[6], s[13] if s[13] is not None else s[7],
+                                                              s[9], s[10]))
+        vr = float(s[11] or 0.0)
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+    ok = (all(map(math.isfinite, (tpos, lon, lat, alt, spd, trk, vr))) and abs(lat) <= 90 and abs(lon) <= 180
+          and -500 < alt < 25e3 and 0 <= spd < 700 and abs(vr) < 200 and now - 300 < tpos <= now + 10)
+    return (icao, cs, tpos, lat, lon, alt, spd, trk, vr) if ok else None
 
 
 def load_env(path=ROOT / ".env"):
@@ -62,6 +94,8 @@ class SimSource:
     """Synthetic traffic, played at `speed`x real time. Fakes come from the exam, like in live mode."""
 
     name = "Simulation"
+    # Planes enter in the first 40% of the hour, so the sky thins out: start a fresh one before it empties.
+    end = 2400.0
 
     def __init__(self, seed, speed):
         self.sc = make_scenario(n_aircraft=100, duration=3600.0, n_ghost=0, n_offset=0, n_clone=0, seed=seed)
@@ -106,16 +140,14 @@ class LiveSource:
 
     def _fetch(self):
         try:
-            snap = self._fetch_adsbfi()
+            return self._fetch_adsbfi()
         except Exception as e:
             print(f"adsb.fi failed ({e}), trying OpenSky")
-            snap = self._fetch_opensky()
-        self.rec.write(json.dumps(snap) + "\n")
-        self.rec.flush()
-        return snap
+            return self._fetch_opensky()
 
     def _fetch_adsbfi(self):
         """adsb.fi aircraft, converted to OpenSky state vectors so ingest and recordings keep one format."""
+        throttle("adsb.fi", 1.1)
         r = requests.get(ADSBFI.format(lat=self.lat, lon=self.lon, dist=DIST_NM), timeout=20,
                          headers={"User-Agent": "crosscheck-portfolio"})
         r.raise_for_status()
@@ -123,20 +155,24 @@ class LiveSource:
         now = j["now"] / 1000
         states = []
         for a in j.get("ac") or []:
-            if "lat" not in a or "seen_pos" not in a:
+            try:  # one malformed aircraft is skipped, not the whole snapshot
+                if "lat" not in a or "seen_pos" not in a:
+                    continue
+                ground = a.get("alt_baro") == "ground"
+                alt = a.get("alt_geom", a.get("alt_baro"))
+                alt = None if ground or alt is None else alt * 0.3048            # ft -> m
+                rate = a.get("geom_rate", a.get("baro_rate"))
+                states.append([a["hex"], a.get("flight", ""), None, now - a["seen_pos"], now, a["lon"], a["lat"], alt,
+                               ground, a["gs"] * 0.514444 if "gs" in a else None,  # kt -> m/s
+                               a.get("track"), rate * 0.00508 if rate is not None else None, None, alt])  # ft/min -> m/s
+            except (TypeError, KeyError, AttributeError):
                 continue
-            ground = a.get("alt_baro") == "ground"
-            alt = a.get("alt_geom", a.get("alt_baro"))
-            alt = None if ground or alt is None else alt * 0.3048            # ft -> m
-            rate = a.get("geom_rate", a.get("baro_rate"))
-            states.append([a["hex"], a.get("flight", ""), None, now - a["seen_pos"], now, a["lon"], a["lat"], alt,
-                           ground, a["gs"] * 0.514444 if "gs" in a else None,  # kt -> m/s
-                           a.get("track"), rate * 0.00508 if rate is not None else None, None, alt])  # ft/min -> m/s
         return {"time": int(now), "states": states, "feed": "adsb.fi"}
 
     def _fetch_opensky(self):
         box = dict(lamin=self.lat - BOX_DEG, lamax=self.lat + BOX_DEG,
                    lomin=self.lon - BOX_DEG * 1.5, lomax=self.lon + BOX_DEG * 1.5)
+        throttle("opensky", 10.0)  # fallback only: region switching must never burn the daily credits
         r = requests.get(OPENSKY, params=box, headers=opensky_auth(), timeout=30)
         if r.status_code == 429:
             raise RuntimeError("OpenSky rate limit reached - use --source replay")
@@ -155,6 +191,8 @@ class LiveSource:
         while True:
             try:
                 snap = await asyncio.to_thread(self._fetch)
+                self.rec.write(json.dumps(snap) + "\n")  # here, not in the thread: a cancelled region never writes
+                self.rec.flush()
                 if self.t0 is None:
                     self.t0 = snap["time"] - self.now()
                 self._ingest(snap, self.t0)
@@ -163,12 +201,14 @@ class LiveSource:
             await asyncio.sleep(self.interval)
 
     def _ingest(self, snap, base):
+        try:
+            now = float(snap["time"])
+        except (TypeError, ValueError, KeyError):
+            return
         for s in snap.get("states") or []:
-            icao, cs, tpos, lon, lat, alt, ground, spd, trk, vr, geo = (
-                s[0], s[1], s[3], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[13])
-            alt = geo if geo is not None else alt
-            if ground or None in (tpos, lon, lat, alt, spd, trk):
+            if not (row := clean_state(s, now)):
                 continue
+            icao, cs, tpos, lat, lon, alt, spd, trk, vr = row
             t = tpos - base
             prev = self.state.get(icao)
             if prev and prev[0] >= t:
@@ -177,10 +217,11 @@ class LiveSource:
             h = np.radians(trk)  # true track, clockwise from north
             v = np.array([spd * np.sin(h), spd * np.cos(h), vr or 0.0])
             self.state[icao] = (t, p, v)
-            self.callsigns[icao] = (cs or "").strip()
+            self.callsigns[icao] = cs
             self.pending.append(Claim(t, icao, p.copy()))
 
     def truth(self, t):
+        self.state = {k: s for k, s in self.state.items() if t - s[0] < 300}  # planes gone 5 min are forgotten
         pts = [p + v * (t - t0) for t0, p, v in self.state.values() if t - t0 < 60]
         return np.array(pts).reshape(-1, 3)
 
@@ -227,9 +268,22 @@ async def world_forever(clients, last):
         await asyncio.sleep(wait)
 
 
+# Only our own files, the pinned map library, its CARTO map and Google Fonts; the page can never be framed.
+CSP = ("default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
+       "style-src 'self' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+       "img-src 'self' data: blob: https://*.cartocdn.com; connect-src 'self' ws: wss: https://*.cartocdn.com; "
+       "worker-src blob:; child-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; "
+       "frame-ancestors 'none'")
+
+
 class NoCacheHandler(http.server.SimpleHTTPRequestHandler):
+    timeout = 15  # a client that opens a connection and goes quiet loses it, instead of holding a thread forever
+
     def end_headers(self):
         self.send_header("Cache-Control", "no-cache")  # revalidate, so an updated page is never served stale
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
 
 
@@ -250,48 +304,46 @@ def nearest_returns(claims, conf):
     P = np.array([tr["pos"] for tr in conf])
     V = np.array([tr["vel"] for tr in conf])
     T = np.array([tr["t"] for tr in conf])
-    out = []
-    for ct, pos, _ in claims:
-        back = P - V * (T - ct)[:, None]
-        d = np.hypot(back[:, 0] - pos[0], back[:, 1] - pos[1])
-        j = int(np.argmin(d))
-        out.append((float(d[j]), back[j]))
-    return out
+    ct = np.array([c[0] for c in claims])
+    pos = np.array([c[1] for c in claims])
+    back = P - V * (T - ct[:, None])[..., None]                              # (claims, tracks, 3)
+    d = np.hypot(back[..., 0] - pos[:, None, 0], back[..., 1] - pos[:, None, 1])
+    j = d.argmin(axis=1)
+    k = np.arange(len(claims))
+    return list(zip(d[k, j].tolist(), back[k, j]))
 
 
 def frame_msg(t, frame, radars, tracks, verdicts, src, latency, last_claim, planted, region, exam, card):
     conf = [tr for tr in tracks if tr["confirmed"]]
-    msg = {"t": round(t, 1), "source": src.name, "region": region, "radars": [], "tracks": [], "aircraft": [],
+    msg = {"t": round(t, 1), "source": src.name, "region": region, "radars": [], "aircraft": [],
            "latency_us": latency, "exam": card}
     for r in radars:
         la, lo, _ = frame.to_lla(r.pos)
         msg["radars"].append({"id": r.id, "lat": float(la), "lon": float(lo), "range": r.max_range})
-    if conf:
-        lla = np.atleast_2d(np.stack(frame.to_lla(np.array([tr["pos"] for tr in conf])), axis=-1))
-        for tr, (la, lo, al) in zip(conf, lla):
-            v = tr["vel"]
-            msg["tracks"].append({
-                "id": tr["id"], "lat": round(float(la), 5), "lon": round(float(lo), 5), "alt": round(float(al)),
-                "spd": round(float(np.hypot(v[0], v[1]))), "hdg": round(float(np.degrees(np.arctan2(v[0], v[1])) % 360)),
-                "vz": round(float(v[2]), 1), "sigma": round(float(np.sqrt((tr["cov"][0, 0] + tr["cov"][1, 1]) / 2))),
-                "mode": ["straight", "left", "right"][int(np.argmax(tr["mu"]))]})
+    # Radar tracks as [lon, lat] dots: the page draws nothing else of them. Rounding is done per array, not per number.
+    msg["tracks"] = (np.round(np.stack(frame.to_lla(np.array([tr["pos"] for tr in conf]))[1::-1], axis=-1), 4).tolist()
+                     if conf else [])
     live = [(icao, c) for icao, c in last_claim.items() if t - c[0] <= 30]
     gaps = nearest_returns([c for _, c in live], conf)
-    near_lla = frame.to_lla(np.array([g[1] for g in gaps])) if gaps else None
+    if live:
+        lat, lon, alt = frame.to_lla(np.array([c[1] for _, c in live]))
+        lat, lon, alt = np.round(lat, 5).tolist(), np.round(lon, 5).tolist(), np.round(alt).astype(int).tolist()
+    if gaps:
+        nlat, nlon, _ = frame.to_lla(np.array([g[1] for g in gaps]))
+        nlat, nlon = np.round(nlat, 5).tolist(), np.round(nlon, 5).tolist()
     for k, (icao, (ct, pos, hdg)) in enumerate(live):
-        la, lo, al = frame.to_lla(pos)
         vd = verdicts.get(icao, {"trust": None, "alert": None, "alert_t": None})
         gap = gaps[k][0] if gaps and gaps[k][0] < NEAR_SHOWN else None
-        msg["aircraft"].append({"icao": icao, "cs": src.callsigns.get(icao, ""), "lat": round(float(la), 5),
-                                "lon": round(float(lo), 5), "alt": round(float(al)), "hdg": hdg,
+        msg["aircraft"].append({"icao": icao, "cs": src.callsigns.get(icao, ""), "lat": lat[k], "lon": lon[k],
+                                "alt": alt[k], "hdg": hdg,
                                 # where radar sees the closest plane, at the moment of this broadcast
-                                "gap": None if gap is None else round(float(gap)),
-                                "near": None if gap is None else [round(float(near_lla[1][k]), 5), round(float(near_lla[0][k]), 5)],
+                                "gap": None if gap is None else round(gap),
+                                "near": None if gap is None else [nlon[k], nlat[k]],
                                 "planted": planted.get(icao),  # answer key: which fakes we planted
                                 "test": exam.status(icao) if exam else None,  # active | caught | missed
                                 "trust": vd["trust"], "alert": vd["alert"], "bias_m": vd.get("bias_m"),
                                 "alert_t": vd["alert_t"] if vd["alert"] else None})
-    return json.dumps(msg)
+    return json.dumps(msg, separators=(",", ":"))
 
 
 def remember(claims, last_claim, planted):
@@ -327,8 +379,11 @@ async def prune_forever():
 
 
 def replay_centre(path):
+    """Mean position in the recording's first snapshot; ValueError if the file holds no usable aircraft."""
     snap = json.loads(Path(path).read_text().splitlines()[0])
-    pts = [(s[6], s[5]) for s in snap.get("states") or [] if s[5] is not None and s[6] is not None]
+    pts = [r[3:5] for s in snap.get("states") or [] if (r := clean_state(s, float(snap["time"])))]
+    if not pts:
+        raise ValueError("no airborne aircraft in the first snapshot")
     return float(np.mean([p[0] for p in pts])), float(np.mean([p[1] for p in pts]))
 
 
@@ -343,8 +398,9 @@ async def run_region(a, rid, want, radars, clients):
     frame = LocalFrame(lat, lon, 0.0)
     task = None
     seed = a.seed if a.seed is not None else secrets.randbelow(10**6)  # a fresh exam every run
+    region["run"] = secrets.token_hex(4)  # the page resets its history when this changes
     if a.source == "sim":
-        src = SimSource(seed, a.speed)
+        src = await asyncio.to_thread(SimSource, seed, a.speed)  # ~2 s of work: keep the event loop serving
     else:
         src = LiveSource(frame, lat, lon, a.interval, a.file if a.source == "replay" else None, a.attacks)
         task = asyncio.create_task(src.run())
@@ -352,13 +408,19 @@ async def run_region(a, rid, want, radars, clients):
     exam = Exam(trust.covered, np.random.default_rng(seed + 1), src.callsigns) if a.source == "sim" or a.attacks else None
     card = None
     print(f"watching {region['name']}" + (f", exam seed {seed} (rerun it with --seed {seed})" if exam else ""))
-    nxt = {r.id: r.phase for r in radars}
+    # The sim starts 5 min in; the tracker and detector need only the last minute of that to warm up.
+    warm = max(0.0, src.now() - 60.0)
+    src.claims_until(warm)  # older broadcasts are dropped, not dumped on the first sweep as a pile of misses
+    nxt = {r.id: r.phase + r.period * math.ceil(max(0.0, warm - r.phase) / r.period) for r in radars}
+    next_forget = 0.0
     try:
         with TrackerProcess(radars) as tp:
-            while a.source == "replay" or want["region"] == rid:
+            while (a.source == "replay" or want["region"] == rid) and src.now() < getattr(src, "end", math.inf):
                 r = min(radars, key=lambda r: nxt[r.id])
                 t = nxt[r.id]
                 nxt[r.id] += r.period
+                # Catching up (the sim starts 5 min in): run the pipeline flat out and send no frames until level.
+                behind = src.now() - t > 2 * r.period
                 await asyncio.sleep(max(0.0, (t - src.now()) / getattr(src, "speed", 1.0)))
                 dets, _ = r.scan(src.truth(t), rng)
                 tracks, us = tp.scan(r.id, t, dets)
@@ -370,7 +432,12 @@ async def run_region(a, rid, want, radars, clients):
                 v = trust.verdicts()
                 if exam:
                     card = dict(exam.score(t, v), seed=seed)
-                if clients:
+                if t >= next_forget:  # a live run lasts days: drop planes long gone so memory and per-scan work stay flat
+                    next_forget = t + 60
+                    trust.forget(t - FORGET_AFTER)
+                    for k in [k for k, c in last_claim.items() if t - c[0] > FORGET_AFTER]:
+                        del last_claim[k]
+                if clients and not behind:
                     broadcast(clients, frame_msg(t, frame, radars, tracks, v, src, us, last_claim, planted, region, exam, card))
     finally:
         if task:
@@ -394,6 +461,13 @@ async def main():
     load_env()
     if a.source == "replay" and not a.file:
         ap.error("--source replay needs --file")
+    if a.source == "replay":
+        try:
+            replay_centre(a.file)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as e:
+            ap.error(f"cannot replay {a.file}: {e}")
+    if not a.speed > 0 or not a.interval >= 1:
+        ap.error("--speed must be above 0 and --interval at least 1 s (adsb.fi allows 1 request per second)")
 
     radars, clients = default_radars(), set()
     # shortcut: one region for everyone connected (any viewer's pick moves all), fine for a single-user demo
@@ -402,6 +476,8 @@ async def main():
                         if a.source != "replay" else []})
 
     async def handler(ws):
+        if len(clients) >= MAX_VIEWERS:
+            return await ws.close(1013, "too many viewers")
         clients.add(ws)
         try:
             await ws.send(hello)
@@ -412,21 +488,31 @@ async def main():
                     rid = json.loads(m).get("region")
                 except (ValueError, AttributeError):
                     continue
-                if rid in REGIONS:  # only known hubs: the browser never picks coordinates
+                if isinstance(rid, str) and rid in REGIONS:  # only known hubs: the browser never picks coordinates
                     want["region"] = rid
         finally:
             clients.discard(ws)
 
+    # Browsers send the page's origin with every WebSocket. Only our own page may connect: any other website
+    # open in the same browser could otherwise read the feed and switch regions. A non-browser sends no Origin.
+    hosts = {"localhost", "127.0.0.1", "[::1]"} | ({a.host} if a.host not in ("0.0.0.0", "::") else set())
+    origins = [f"http://{h}:{a.port}" for h in sorted(hosts)]
     serve_static(a.host, a.port)
     asyncio.create_task(prune_forever())
     if a.source == "live" and os.environ.get("OPENSKY_CLIENT_ID"):
         asyncio.create_task(world_forever(clients, world))
     elif a.source == "live":
         print("world dots off: add OPENSKY_CLIENT_ID/SECRET to .env")
-    async with serve(handler, a.host, a.port + 1):
+    async with serve(handler, a.host, a.port + 1, origins=origins, max_size=4096):  # messages are {"region": id}
         print(f"open http://localhost:{a.port}   (source: {a.source})")
         while True:
-            await run_region(a, want["region"], want, radars, clients)
+            try:
+                await run_region(a, want["region"], want, radars, clients)
+            except FileNotFoundError:
+                raise  # tracker not built: restarting cannot help
+            except Exception as e:  # one bad scan must not take the page down: log it and restart the pipeline
+                print(f"pipeline stopped ({e!r}), restarting in 2 s")
+                await asyncio.sleep(2)
 
 
 if __name__ == "__main__":
