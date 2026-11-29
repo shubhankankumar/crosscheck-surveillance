@@ -3,7 +3,7 @@
 //   D range az el                                   one detection in the current scan
 //   E sensor_id t                                   end of scan -> process + emit tracks
 // Output per scan on stdout:
-//   T t id status x y z vx vy vz pxx pxy pxz pyy pyz pzz mu_cv mu_left mu_right
+//   T t id status x y z vx vy vz pxx pxy pxz pyy pyz pzz mu_cv mu_left mu_right mu_speed
 //   F t n_tracks processing_microseconds
 #include <chrono>
 #include <cstdio>
@@ -52,10 +52,10 @@ int main() {
             for (const auto& tr : tracker.tracks()) {
                 trk::Vec6 x = tr.f.state();
                 trk::Mat6 P = tr.f.cov();
-                const trk::Vec3& mu = tr.f.mode_probs();
-                std::printf("T %.3f %d %d %.2f %.2f %.2f %.3f %.3f %.3f %.1f %.1f %.1f %.1f %.1f %.1f %.4f %.4f %.4f\n",
+                const auto& mu = tr.f.mode_probs();
+                std::printf("T %.3f %d %d %.2f %.2f %.2f %.3f %.3f %.3f %.1f %.1f %.1f %.1f %.1f %.1f %.4f %.4f %.4f %.4f\n",
                             t, tr.id, (int)tr.status, x(0), x(2), x(4), x(1), x(3), x(5),
-                            P(0, 0), P(0, 2), P(0, 4), P(2, 2), P(2, 4), P(4, 4), mu(0), mu(1), mu(2));
+                            P(0, 0), P(0, 2), P(0, 4), P(2, 2), P(2, 4), P(4, 4), mu(0), mu(1), mu(2), mu(3));
             }
             std::printf("F %.3f %zu %lld\n", t, tracker.tracks().size(), (long long)us);
             std::fflush(stdout);

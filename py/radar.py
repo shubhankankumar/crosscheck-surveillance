@@ -77,11 +77,11 @@ class TrackerProcess:
             if line[0] == "F":
                 break
             rows.append(line[2:])
-        # One numeric parse for the whole sweep: T t id status x y z vx vy vz pxx pxy pxz pyy pyz pzz mu*3
-        v = np.array(" ".join(rows).split(), float).reshape(-1, 18)
+        # One numeric parse for the whole sweep: T t id status x y z vx vy vz pxx pxy pxz pyy pyz pzz mu*4
+        v = np.array(" ".join(rows).split(), float).reshape(-1, 19)
         cov = v[:, [9, 10, 11, 10, 12, 13, 11, 13, 14]].reshape(-1, 3, 3)
         return [{"id": int(r[1]), "confirmed": r[2] == 1, "t": float(r[0]), "pos": r[3:6], "vel": r[6:9],
-                 "cov": c, "mu": r[15:18]} for r, c in zip(v, cov)], int(line.split()[3])
+                 "cov": c, "mu": r[15:19]} for r, c in zip(v, cov)], int(line.split()[3])
 
     def close(self):
         if self.p.poll() is None:
