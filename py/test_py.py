@@ -160,13 +160,15 @@ def test_frame_msg_builds_with_tracks_and_verdicts():
     from evaluate import default_radars
     from geo import LocalFrame
     from server import frame_msg
-    tr = {"id": 1, "confirmed": True, "pos": np.array([1e3, 2e3, 9e3]), "vel": np.array([200.0, 0, 0]),
+    tr = {"id": 1, "confirmed": True, "t": 10.0, "pos": np.array([1.2e3, 2e3, 9e3]), "vel": np.array([200.0, 0, 0]),
           "cov": np.eye(3) * 100, "mu": np.array([1.0, 0, 0])}
     src = types.SimpleNamespace(name="Simulation", callsigns={"A": "TEST1"})
     msg = json.loads(frame_msg(10.0, LocalFrame(38.85, -77.04, 0.0), default_radars(), [tr],
                                {"A": {"trust": 0.95, "alert": None, "alert_t": None}}, src, 500,
                                {"A": (9.0, np.array([1e3, 2e3, 9e3]), 90)}, {}, None, None, None))
-    assert len(msg["tracks"]) == 1 and msg["aircraft"][0]["cs"] == "TEST1" and msg["aircraft"][0]["trust"] == 0.95
+    a = msg["aircraft"][0]
+    assert len(msg["tracks"]) == 1 and a["cs"] == "TEST1" and a["trust"] == 0.95
+    assert a["gap"] == 0 and a["near"] is not None  # track moved back 1 s at 200 m/s lands on the claim
 
 
 def test_drift_plant_moves_only_victim_after_onset():

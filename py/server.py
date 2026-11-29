@@ -233,6 +233,26 @@ def serve_static(port):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
 
+NEAR_SHOWN = 30e3  # a radar return further than this is not "nearby": show no gap
+
+
+def nearest_returns(claims, conf):
+    """Per (t, pos, hdg) claim: (horizontal metres, ENU point) of the closest radar track, moved back to the
+    claim's own time so a plane flying 250 m/s is not counted as 1 km off just because the report is 4 s old."""
+    if not claims or not conf:
+        return []
+    P = np.array([tr["pos"] for tr in conf])
+    V = np.array([tr["vel"] for tr in conf])
+    T = np.array([tr["t"] for tr in conf])
+    out = []
+    for ct, pos, _ in claims:
+        back = P - V * (T - ct)[:, None]
+        d = np.hypot(back[:, 0] - pos[0], back[:, 1] - pos[1])
+        j = int(np.argmin(d))
+        out.append((float(d[j]), back[j]))
+    return out
+
+
 def frame_msg(t, frame, radars, tracks, verdicts, src, latency, last_claim, planted, region, exam, card):
     conf = [tr for tr in tracks if tr["confirmed"]]
     msg = {"t": round(t, 1), "source": src.name, "region": region, "radars": [], "tracks": [], "aircraft": [],
@@ -249,13 +269,18 @@ def frame_msg(t, frame, radars, tracks, verdicts, src, latency, last_claim, plan
                 "spd": round(float(np.hypot(v[0], v[1]))), "hdg": round(float(np.degrees(np.arctan2(v[0], v[1])) % 360)),
                 "vz": round(float(v[2]), 1), "sigma": round(float(np.sqrt((tr["cov"][0, 0] + tr["cov"][1, 1]) / 2))),
                 "mode": ["straight", "left", "right"][int(np.argmax(tr["mu"]))]})
-    for icao, (ct, pos, hdg) in last_claim.items():
-        if t - ct > 30:
-            continue
+    live = [(icao, c) for icao, c in last_claim.items() if t - c[0] <= 30]
+    gaps = nearest_returns([c for _, c in live], conf)
+    near_lla = frame.to_lla(np.array([g[1] for g in gaps])) if gaps else None
+    for k, (icao, (ct, pos, hdg)) in enumerate(live):
         la, lo, al = frame.to_lla(pos)
         vd = verdicts.get(icao, {"trust": None, "alert": None, "alert_t": None})
+        gap = gaps[k][0] if gaps and gaps[k][0] < NEAR_SHOWN else None
         msg["aircraft"].append({"icao": icao, "cs": src.callsigns.get(icao, ""), "lat": round(float(la), 5),
                                 "lon": round(float(lo), 5), "alt": round(float(al)), "hdg": hdg,
+                                # where radar sees the closest plane, at the moment of this broadcast
+                                "gap": None if gap is None else round(float(gap)),
+                                "near": None if gap is None else [round(float(near_lla[1][k]), 5), round(float(near_lla[0][k]), 5)],
                                 "planted": planted.get(icao),  # answer key: which fakes we planted
                                 "test": exam.status(icao) if exam else None,  # active | caught | missed
                                 "trust": vd["trust"], "alert": vd["alert"],

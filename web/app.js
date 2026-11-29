@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {
   view: params.get("view") === "alerts" ? "alerts" : "all", sel: params.get("sel"), region: params.get("region"),
-  regions: [], frame: null, world: [], connected: false, ws: null,
+  regions: [], frame: null, world: [], hist: new Map(), connected: false, ws: null,
 };
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const css = getComputedStyle(document.documentElement);
@@ -97,7 +97,7 @@ function initMap() {
     map.on("error", (e) => console.error(e.error || e));
     map.on("load", () => {
       map.addImage("plane", planeIcon(), { sdf: true, pixelRatio: 2 });
-      for (const id of ["world", "cover", "radars", "tracks", "planes"]) map.addSource(id, { type: "geojson", data: fc([]) });
+      for (const id of ["world", "gap", "cover", "radars", "tracks", "planes"]) map.addSource(id, { type: "geojson", data: fc([]) });
       // Every airborne plane on Earth (OpenSky, live mode only): faint context under the tracked region.
       map.addLayer({ id: "world", type: "circle", source: "world", paint: {
         "circle-radius": ["interpolate", ["linear"], ["zoom"], 2, 1.3, 8, 2.5], "circle-color": col["--color-muted"], "circle-opacity": 0.75 } });
@@ -106,6 +106,11 @@ function initMap() {
         paint: { "line-color": col["--color-accent"], "line-width": 1.5, "line-opacity": 0.5, "line-dasharray": [3, 2] } });
       map.addLayer({ id: "radars", type: "circle", source: "radars",
         paint: { "circle-radius": 6, "circle-color": col["--color-paper-3"], "circle-stroke-color": col["--color-ink"], "circle-stroke-width": 3 } });
+      // Selected plane: a dashed line from where it says it is to where radar sees the closest plane.
+      map.addLayer({ id: "gap-line", type: "line", source: "gap", filter: ["==", ["geometry-type"], "LineString"],
+        paint: { "line-color": col["--color-ink"], "line-width": 2, "line-dasharray": [2, 1.5] } });
+      map.addLayer({ id: "gap-end", type: "circle", source: "gap", filter: ["==", ["geometry-type"], "Point"],
+        paint: { "circle-radius": 7, "circle-color": "rgba(0,0,0,0)", "circle-stroke-color": col["--color-accent"], "circle-stroke-width": 2.5 } });
       map.addLayer({ id: "tracks", type: "circle", source: "tracks",
         paint: { "circle-radius": ["interpolate", ["linear"], ["zoom"], 5, 2.5, 10, 5], "circle-color": col["--color-accent"] } });
       const by = (k) => ["match", ["get", "kind"], ...k, col["--color-muted"]];
@@ -176,6 +181,10 @@ function drawMap(f) {
     el.dataset.kind = kind;
   }
   for (const [k, m] of tags) if (!want.has(k)) { m.remove(); tags.delete(k); }
+  const s = f.aircraft.find((a) => a.icao === state.sel);
+  map.getSource("gap").setData(fc(s && s.near ? [
+    { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: [[s.lon, s.lat], s.near] } },
+    point(s.near[0], s.near[1], {})] : []));
 }
 
 function drawWorld() {
@@ -266,9 +275,88 @@ function render() {
     $("statement-text").textContent = "No planes reporting in this area yet.";
     $("statement-meta").textContent = "Live data arrives every few seconds; a simulation fills within a minute.";
   }
+  renderDetail(f);
   renderLedger(f);
   drawMap(f);
 }
+
+// ---------- why: the selected plane ----------
+const HIST_MAX = 400;  // about ten minutes of sweeps per plane
+function remember(f) {
+  for (const a of f.aircraft) {
+    if (a.trust == null) continue;
+    let h = state.hist.get(a.icao);
+    if (!h) state.hist.set(a.icao, (h = []));
+    if (!h.length || h[h.length - 1][0] < f.t) h.push([f.t, a.trust]);
+    if (h.length > HIST_MAX) h.shift();
+  }
+}
+
+function why(a, kind) {
+  const gap = a.gap == null ? null : dist(a.gap);
+  if (a.alert === "ghost") return "Radar sees no plane where it says it is" + (gap ? `. The closest radar plane is ${gap} away.` : ", or anywhere near.");
+  if (a.alert === "offset") return `Radar sees an unidentified plane ${gap || "nearby"} from where this one says it is. It looks like a real plane whose broadcast was pushed off course.`;
+  if (a.alert === "clone") return "This identity is broadcast from two places at once: its reports jump further than any plane can fly.";
+  if (a.trust == null) return "It's outside radar range, so nothing can be checked yet.";
+  if (kind === "verified") return `Radar sees a plane ${gap || "right"} from where it says it is: within normal GPS and radar error.`;
+  return "Radar hasn't confirmed it yet: it's new, near the edge of range, or radar keeps missing it.";
+}
+
+function renderDetail(f) {
+  const a = state.sel && f.aircraft.find((x) => x.icao === state.sel);
+  $("detail").hidden = !a;
+  if (!a) return;
+  const kind = kindOf(a);
+  $("detail-name").textContent = nameOf(a);  // network text: never innerHTML
+  $("detail-verdict").textContent = VERDICT[kind];
+  $("detail-verdict").dataset.kind = kind;
+  $("detail-why").textContent = why(a, kind);
+  $("detail-key").hidden = !a.planted;
+  $("detail-key").textContent = a.planted ? `Answer key: we planted this as ${ATTACK[a.planted]}` +
+    (a.test === "missed" ? ". The detector never flagged it." : a.test === "caught" || a.alert ? ", and the detector caught it." : ". Still waiting to see if it gets caught.") : "";
+  $("d-trust").textContent = a.trust == null ? "Not checked" : `${Math.round(a.trust * 100)}%`;
+  $("d-gap").textContent = a.gap == null ? "None in range" : dist(a.gap);
+  $("d-level").textContent = level(a.alt);
+  drawSpark(state.hist.get(a.icao) || [], f.t);
+}
+
+// One series, so no legend: the caption names it. The dashed line is the alarm level.
+function drawSpark(h, now) {
+  const svg = $("spark"), W = svg.clientWidth || 380, H = 96, L = 34, R = 8, T = 8, B = 20;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const t0 = h.length ? Math.min(h[0][0], now - 60) : now - 60;
+  const x = (t) => L + ((t - t0) / Math.max(1, now - t0)) * (W - L - R);
+  const y = (v) => T + (1 - v) * (H - T - B);
+  const pts = h.map(([t, v]) => `${x(t).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  const NS = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs, text) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text) e.textContent = text; return e; };
+  const desc = $("spark-desc");
+  desc.textContent = h.length ? `Trust went from ${Math.round(h[0][1] * 100)}% to ${Math.round(h[h.length - 1][1] * 100)}% over ${clock(now - h[0][0])}.` : "No trust history yet.";
+  svg.replaceChildren(desc,
+    el("line", { x1: L, x2: W - R, y1: y(1), y2: y(1), class: "spark-grid" }),
+    el("line", { x1: L, x2: W - R, y1: y(0), y2: y(0), class: "spark-axis" }),
+    el("line", { x1: L, x2: W - R, y1: y(0.2), y2: y(0.2), class: "spark-alarm" }),
+    el("text", { x: L - 6, y: y(1) + 4, class: "spark-label", "text-anchor": "end" }, "100%"),
+    el("text", { x: L - 6, y: y(0) + 4, class: "spark-label", "text-anchor": "end" }, "0%"),
+    el("text", { x: W - R, y: y(0.2) - 4, class: "spark-label", "text-anchor": "end" }, "alarm below 20%"),
+    el("text", { x: L, y: H - 4, class: "spark-label" }, `${clock(now - t0)} ago`),
+    el("text", { x: W - R, y: H - 4, class: "spark-label", "text-anchor": "end" }, "now"),
+    el("polyline", { points: pts, class: "spark-line" }),
+    el("circle", { r: 4, class: "spark-dot", cx: -10, cy: -10, id: "spark-dot" }));
+  svg.onpointermove = (e) => {
+    if (!h.length) return;
+    const r = svg.getBoundingClientRect(), px = ((e.clientX - r.left) / r.width) * W;
+    const p = h.reduce((b, q) => (Math.abs(x(q[0]) - px) < Math.abs(x(b[0]) - px) ? q : b));
+    $("spark-dot").setAttribute("cx", x(p[0]));
+    $("spark-dot").setAttribute("cy", y(p[1]));
+    const tip = $("spark-tip");
+    tip.hidden = false;
+    tip.textContent = `${clock(now - p[0])} ago: ${Math.round(p[1] * 100)}%`;
+    tip.style.left = `${(x(p[0]) / W) * 100}%`;
+  };
+  svg.onpointerleave = () => { $("spark-tip").hidden = true; $("spark-dot").setAttribute("cx", -10); };
+}
+$("detail-close").addEventListener("click", () => { state.sel = null; setUrl(); render(); });
 
 function renderExam(x) {
   $("exam").hidden = !x;
@@ -386,8 +474,9 @@ function connect() {
       if (state.region && msg.regions.some((r) => r.id === state.region)) ws.send(JSON.stringify({ region: state.region }));
       return render();
     }
-    if (state.frame && msg.region && state.frame.region && msg.region.id !== state.frame.region.id) state.sel = null;
+    if (state.frame && msg.region && state.frame.region && msg.region.id !== state.frame.region.id) { state.sel = null; state.hist.clear(); }
     state.frame = msg;
+    remember(msg);
     if (msg.region && msg.region.id && !state.region) { state.region = msg.region.id; setUrl(); }
     render();
   };

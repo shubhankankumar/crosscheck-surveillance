@@ -47,6 +47,28 @@
         <p class="statement-meta" id="statement-meta">Three radars sweep every four to six seconds.</p>
       </section>
 
+      <section class="detail" id="detail" hidden aria-labelledby="detail-name">
+        <div class="detail-head">
+          <h2 id="detail-name"></h2>
+          <button type="button" class="detail-close" id="detail-close">Close</button>
+        </div>
+        <p class="detail-verdict"><span class="verdict" id="detail-verdict"></span></p>
+        <p class="detail-why" id="detail-why"></p>
+        <p class="detail-key" id="detail-key" hidden></p>
+        <dl class="detail-figs">
+          <div><dt>Trust</dt><dd id="d-trust"></dd></div>
+          <div><dt>Nearest radar plane</dt><dd id="d-gap"></dd></div>
+          <div><dt>Level</dt><dd id="d-level"></dd></div>
+        </dl>
+        <figure class="spark">
+          <figcaption>Trust since we started watching it</figcaption>
+          <div class="spark-plot">
+            <svg id="spark" role="img" aria-labelledby="spark-desc"><desc id="spark-desc"></desc></svg>
+            <p class="spark-tip" id="spark-tip" hidden></p>
+          </div>
+        </figure>
+      </section>
+
       <dl class="stats">
         <div><dt>Reported</dt><dd class="figure" id="s-reported"></dd><p class="stat-help">Planes that told us where they are</p></div>
         <div><dt>Verified</dt><dd class="figure" id="s-verified"></dd><p class="stat-help">Our radar sees them where they say</p></div>
