@@ -123,19 +123,28 @@ public:
 
     // Combined posterior; valid after update() or miss().
     Vec6 state() const { return combine(x_, P_, mu_).first; }
-    Vec6 predicted_state() const { return combine(xp_, Pp_, cbar_).first; }
     double time() const { return t_; }
     Mat6 cov() const { return combine(x_, P_, mu_).second; }
     const Vec3& mode_probs() const { return mu_; }
 
-    // Squared Mahalanobis distance and log|S| of a measurement against the prediction.
-    std::pair<double, double> gate(const Vec3& z, const Sensor& s) const {
+    // The prediction as one radar sees it: expected measurement, factored innovation covariance S, log|S|.
+    // Depends only on the track, so it is built once per scan and reused for every detection.
+    struct Gate {
+        Vec3 z;
+        Eigen::LDLT<Mat3> S;
+        double logdet;
+        double range() const { return z(0); }
+        double d2(const Vec3& meas) const {  // squared Mahalanobis distance of a measurement
+            Vec3 nu = meas - z;
+            nu(1) = wrap(nu(1));
+            return nu.dot(S.solve(nu));
+        }
+    };
+    Gate gate(const Sensor& s) const {
         auto [x, P] = combine(xp_, Pp_, cbar_);
         Mat36 H = jacobian(x, s);
         Mat3 S = H * P * H.transpose() + s.R();
-        Vec3 nu = z - measure(x, s);
-        nu(1) = wrap(nu(1));
-        return {nu.dot(S.ldlt().solve(nu)), std::log(S.determinant())};
+        return {measure(x, s), S.ldlt(), std::log(S.determinant())};
     }
 
     void update(const Vec3& z, const Sensor& s) {

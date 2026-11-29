@@ -42,9 +42,10 @@ public:
 
         // Only tracks the radar can see take part (and can be penalised for a miss).
         std::vector<int> vis;
+        std::vector<IMM::Gate> gates;
         for (int i = 0; i < (int)tracks_.size(); ++i) {
-            Vec6 x = tracks_[i].f.predicted_state();
-            if (measure(x, s)(0) < s.max_range) vis.push_back(i);
+            IMM::Gate g = tracks_[i].f.gate(s);
+            if (g.range() < s.max_range) { vis.push_back(i); gates.push_back(std::move(g)); }
         }
 
         // Cost matrix: [tracks x (detections + one "missed" column per track)].
@@ -52,15 +53,12 @@ public:
         const double BIG = 1e12;
         std::vector<std::vector<double>> cost(n, std::vector<double>(m + n, BIG));
         for (int r = 0; r < n; ++r) {
-            const IMM& f = tracks_[vis[r]].f;
-            double logdet = 0;
+            const IMM::Gate& g = gates[r];
             for (int c = 0; c < m; ++c) {
-                auto [d2, ld] = f.gate(dets[c], s);
-                logdet = ld;
-                if (d2 < cfg_.gate) cost[r][c] = d2 + ld;
+                double d2 = g.d2(dets[c]);
+                if (d2 < cfg_.gate) cost[r][c] = d2 + g.logdet;
             }
-            if (m == 0) logdet = f.gate(measure(f.predicted_state(), s), s).second;
-            cost[r][m + r] = cfg_.gate + logdet;
+            cost[r][m + r] = cfg_.gate + g.logdet;
         }
         std::vector<int> assign = hungarian(cost);
 
@@ -115,18 +113,28 @@ private:
         tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), dead), tracks_.end());
 
         // Two confirmed tracks on one aircraft (e.g. born from two radars): keep the older.
-        for (size_t i = 0; i < tracks_.size(); ++i) {
-            for (size_t j = i + 1; j < tracks_.size(); ++j) {
-                Track &a = tracks_[i], &b = tracks_[j];
-                if (a.status != Status::Confirmed || b.status != Status::Confirmed) continue;
-                Vec6 xa = a.f.state(), xb = b.f.state();
-                Mat6 Ps = a.f.cov() + b.f.cov();
+        // Each track's combined state and covariance are computed once, not once per pair.
+        std::vector<size_t> conf;
+        std::vector<Vec6> xs;
+        std::vector<Mat6> Ps;
+        for (size_t i = 0; i < tracks_.size(); ++i)
+            if (tracks_[i].status == Status::Confirmed) {
+                conf.push_back(i);
+                xs.push_back(tracks_[i].f.state());
+                Ps.push_back(tracks_[i].f.cov());
+            }
+        for (size_t i = 0; i < conf.size(); ++i) {
+            for (size_t j = i + 1; j < conf.size(); ++j) {
+                const Vec6 &xa = xs[i], &xb = xs[j];
+                Vec3 dv(xa(1) - xb(1), xa(3) - xb(3), xa(5) - xb(5));
+                if (dv.norm() >= 30.0) continue;  // cheap test first: different velocities, different aircraft
+                Mat6 P = Ps[i] + Ps[j];
                 Vec3 dp(xa(0) - xb(0), xa(2) - xb(2), xa(4) - xb(4));
                 Mat3 Sp;
                 for (int k = 0; k < 3; ++k)
-                    for (int l = 0; l < 3; ++l) Sp(k, l) = Ps(2 * k, 2 * l);
-                Vec3 dv(xa(1) - xb(1), xa(3) - xb(3), xa(5) - xb(5));
-                if (dp.dot(Sp.ldlt().solve(dp)) < 9.0 && dv.norm() < 30.0)
+                    for (int l = 0; l < 3; ++l) Sp(k, l) = P(2 * k, 2 * l);
+                Track &a = tracks_[conf[i]], &b = tracks_[conf[j]];
+                if (dp.dot(Sp.ldlt().solve(dp)) < 9.0)
                     (a.id < b.id ? b : a).misses = 1 << 20;  // mark the younger for deletion
             }
         }
