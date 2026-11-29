@@ -562,8 +562,7 @@ for (const b of document.querySelectorAll(".toggle-btn")) {
 
 // ---------- connection ----------
 function connect() {
-  const port = (Number(location.port) || 8000) + 1;
-  const ws = new WebSocket(`ws://${location.hostname || "127.0.0.1"}:${port}`);
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host || "127.0.0.1:8000"}/ws`);
   state.ws = ws;
   ws.onopen = () => { state.connected = true; render(); };
   ws.onmessage = (m) => {

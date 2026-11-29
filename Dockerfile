@@ -1,7 +1,7 @@
 # One-command run with Podman (or Docker):
 #   podman build -t crosscheck .
-#   podman run --rm -p 8000:8000 -p 8001:8001 crosscheck                       # simulation
-#   podman run --rm -p 8000:8000 -p 8001:8001 --env-file .env crosscheck --source live --attacks
+#   podman run --rm -p 8000:8000 crosscheck                       # simulation
+#   podman run --rm -p 8000:8000 --env-file .env crosscheck --source live --attacks
 # Then open http://localhost:8000
 
 # Stage 1: build the C++ tracker and run its tests; the image fails to build if they fail.
@@ -29,6 +29,6 @@ COPY web web
 COPY recordings/sample_frankfurt.jsonl recordings/
 RUN adduser -D app && chown -R app /app
 USER app
-EXPOSE 8000 8001
+EXPOSE 8000
 ENTRYPOINT ["python", "-u", "py/server.py", "--host", "0.0.0.0"]
 CMD ["--source", "sim"]

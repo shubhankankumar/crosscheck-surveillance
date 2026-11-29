@@ -1,3 +1,14 @@
+---
+title: Crosscheck Surveillance
+emoji: ✈️
+colorFrom: blue
+colorTo: gray
+sdk: docker
+app_port: 8000
+pinned: false
+short_description: Radar tracks vs ADS-B broadcasts, flags spoofed aircraft
+---
+
 # Multi-Sensor Air Surveillance with ADS-B Spoof Detection
 
 Aircraft broadcast their own positions (ADS-B), unauthenticated. This system does not trust
@@ -110,8 +121,8 @@ python -m venv .venv; .venv\Scripts\python -m pip install -r requirements.txt   
 Or with Podman / Docker (builds the tracker on Linux and runs its tests during the build):
 ```
 podman build -t crosscheck .
-podman run --rm -p 8000:8000 -p 8001:8001 crosscheck
-podman run --rm -p 8000:8000 -p 8001:8001 --env-file .env crosscheck --source live --attacks
+podman run --rm -p 8000:8000 crosscheck
+podman run --rm -p 8000:8000 --env-file .env crosscheck --source live --attacks
 ```
 
 ## Live display (Crosscheck)

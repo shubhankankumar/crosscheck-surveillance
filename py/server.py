@@ -8,8 +8,6 @@ Then open http://localhost:8000
 """
 import argparse
 import asyncio
-import functools
-import http.server
 import json
 import math
 import os
@@ -22,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import requests
 from websockets.asyncio.server import broadcast, serve
+from websockets.datastructures import Headers
 
 from evaluate import default_radars
 from geo import LocalFrame
@@ -304,29 +303,32 @@ async def world_forever(clients, last):
         await asyncio.sleep(wait)
 
 
-# Only our own files, the pinned map library, its CARTO map and Google Fonts; the page can never be framed.
+# Only our own files, the pinned map library, its CARTO map and Google Fonts; only the Hugging Face Space page may frame it.
 CSP = ("default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
        "style-src 'self' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
        "img-src 'self' data: blob: https://*.cartocdn.com; connect-src 'self' ws: wss: https://*.cartocdn.com; "
        "worker-src blob:; child-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; "
-       "frame-ancestors 'none'")
+       "frame-ancestors 'self' https://huggingface.co")
 
 
-class NoCacheHandler(http.server.SimpleHTTPRequestHandler):
-    timeout = 15  # a client that opens a connection and goes quiet loses it, instead of holding a thread forever
-
-    def end_headers(self):
-        self.send_header("Cache-Control", "no-cache")  # revalidate, so an updated page is never served stale
-        self.send_header("Content-Security-Policy", CSP)
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        super().end_headers()
+# The page and the live feed share one port (free hosts give only one): a plain GET gets a file, /ws the feed.
+PAGE_FILES = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
+              "app.css": "text/css", "base.css": "text/css", "tokens.css": "text/css"}
 
 
-def serve_static(host, port):
-    handler = functools.partial(NoCacheHandler, directory=str(ROOT / "web"))
-    httpd = http.server.ThreadingHTTPServer((host, port), handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+def serve_page(conn, request):
+    if request.path == "/ws":
+        return None  # carry on with the WebSocket handshake
+    name = request.path.split("?")[0].lstrip("/") or "index.html"
+    if name not in PAGE_FILES:  # a fixed list: no path from the browser ever reaches the disk
+        return conn.respond(404, "not found\n")
+    body = (ROOT / "web" / name).read_bytes()  # read each time, so an edited page shows on reload
+    r = conn.respond(200, "")
+    r.body, r.headers = body, Headers([
+        ("Date", r.headers["Date"]), ("Connection", "close"), ("Content-Type", PAGE_FILES[name]),
+        ("Content-Length", str(len(body))), ("Cache-Control", "no-cache"),  # never serve an updated page stale
+        ("Content-Security-Policy", CSP), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")])
+    return r
 
 
 NEAR_SHOWN = 30e3  # a radar return further than this is not "nearby": show no gap
@@ -493,7 +495,7 @@ async def main():
     ap.add_argument("--attacks", action="store_true", help="run the random exam (planted fakes) on live data")
     ap.add_argument("--speed", type=float, default=2.0, help="sim playback speed")
     ap.add_argument("--seed", type=int, help="repeat an exam exactly (default: a new random one)")
-    ap.add_argument("--port", type=int, default=8000, help="page port; the live feed uses port + 1")
+    ap.add_argument("--port", type=int, default=8000, help="port for the page and its live feed")
     ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 inside a container; keep the default otherwise")
     a = ap.parse_args()
     load_env()
@@ -535,13 +537,14 @@ async def main():
     # open in the same browser could otherwise read the feed and switch regions. A non-browser sends no Origin.
     hosts = {"localhost", "127.0.0.1", "[::1]"} | ({a.host} if a.host not in ("0.0.0.0", "::") else set())
     origins = [f"http://{h}:{a.port}" for h in sorted(hosts)]
-    serve_static(a.host, a.port)
+    if os.environ.get("SPACE_HOST"):  # set by Hugging Face Spaces to the public name, e.g. user-space.hf.space
+        origins.append(f"https://{os.environ['SPACE_HOST']}")
     asyncio.create_task(prune_forever())
     if a.source == "live" and os.environ.get("OPENSKY_CLIENT_ID"):
         asyncio.create_task(world_forever(clients, world))
     elif a.source == "live":
         print("world dots off: add OPENSKY_CLIENT_ID/SECRET to .env")
-    async with serve(handler, a.host, a.port + 1, origins=origins, max_size=4096):  # messages are {"region": id}
+    async with serve(handler, a.host, a.port, origins=origins, max_size=4096, process_request=serve_page):  # messages are {"region": id}
         print(f"open http://localhost:{a.port}   (source: {a.source})")
         while True:
             try:
