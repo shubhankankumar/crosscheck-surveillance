@@ -1,5 +1,4 @@
 numpy==2.5.5
 requests==2.34.2
-scikit-learn==1.9.1
 scipy==1.18.1
 websockets==17.4
