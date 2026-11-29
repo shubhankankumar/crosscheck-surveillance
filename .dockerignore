@@ -1,0 +1,10 @@
+# Never bake secrets or local builds into the image: pass .env at run time with --env-file.
+.env
+.venv/
+bin/
+results/
+recordings/live_*.jsonl
+recordings/opensky_*.jsonl
+.git/
+.hallmark/
+**/__pycache__/

@@ -1,11 +1,12 @@
 """Simulated surveillance radars and the bridge to the C++ tracker process."""
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-TRACKER_EXE = Path(__file__).resolve().parent.parent / "bin" / "tracker.exe"
+TRACKER_EXE = Path(__file__).resolve().parent.parent / "bin" / ("tracker.exe" if os.name == "nt" else "tracker")
 
 
 @dataclass

@@ -20,7 +20,7 @@ traffic + attacks ─► claims (ADS-B) ─────────────�
 |---|---|
 | Position error, raw radar → tracked | 617 m → **137 m** (4.5× better) |
 | Visible aircraft held by a confirmed track | **99.1%** |
-| Tracker latency per radar scan | mean **0.8 ms**, p99 2.0 ms |
+| Tracker latency per radar scan | mean **0.7 ms**, p99 1.7 ms |
 | Time to confirm a new aircraft | 4.1 s |
 
 | Spoof detection | |
@@ -28,23 +28,46 @@ traffic + attacks ─► claims (ADS-B) ─────────────�
 | Ghost aircraft detected | **15/15**, median 35 s |
 | Drag-off (1–5 km) position spoofs | **15/15**, median 32 s after onset |
 | Cloned identities | **10/10**, median 7 s |
-| False alarms on genuine aircraft | 6/175 (3.4%) |
+| False alarms on genuine aircraft | **0/175** (was 6/175 before the gating fix below) |
 | Attack type classified correctly | 39/40 |
 
 **Where drag-off detection breaks** (`py/drift_test.py --runs 5`, 10 attacked aircraft per setting):
 
 | Fixed lie (claimed vs real position) | Caught | | Steady slide | Caught | Lie size when caught (median) |
 |---|---|---|---|---|---|
-| 50 m | 0/10 | | 1 m/s | 10/10 | 206 m after 206 s |
-| 100 m | 0/10 | | 2 m/s | 10/10 | 199 m after 99 s |
-| 150 m | 10/10, median 97 s | | 5 m/s | 10/10 | 273 m after 55 s |
+| 50 m | 2/10, median 214 s | | 1 m/s | 10/10 | 150 m after 150 s |
+| 100 m | **10/10**, median 71 s | | 2 m/s | 10/10 | 172 m after 86 s |
+| 150 m | 10/10, median 55 s | | 5 m/s | 10/10 | 273 m after 55 s |
 | 200 m | 10/10, median 27 s | | 10 m/s | 10/10 | 397 m after 40 s |
 | 500 m | 10/10, median 23 s | | 50 m/s | 10/10 | 1297 m after 26 s |
 
-A lie under ~100–150 m hides inside the tracker's own position error (137 m), so it is never
-caught; any slide, however slow, is caught once it grows past ~200 m. These sweeps plant only
-drag-offs (no ghosts or clones) and saw 0/270 false alarms; the mixed-attack run above is the
-honest false-alarm figure.
+Before the bias test (below), 50 m and 100 m lies were 0/10: a single report that far off is
+inside the tracker's own position error (137 m). Averaging the last 12 reports shrinks the noise,
+so a steady 100 m lean now stands out; 50 m mostly still hides. 0/270 false alarms in these sweeps.
+
+**Random exam** (`py/exam_eval.py --runs 10 --minutes 30`): every 10 minutes 3–12 fakes with random
+kind, victim, start time and size of lie, so the detector never sees the same test twice.
+
+| 10 random exams × 30 min | Before today's fixes | Now |
+|---|---|---|
+| False alarms on real planes | 74/1200 (6.2%) | **12/1200 (1.0%)** |
+| Ghosts (0.5–10 km beside a real plane) | 68/72 | 70/74, median 35 s |
+| Drags (50 m–5 km, ramped over 20–180 s) | 52/72, type named right 1/52 | 58/77, **type named right 58/58** |
+| — of which under 100 m / 100–150 m | 0/10 / 1/6 | 0/10 / 4/7 |
+| Clones (5–60 km away) | 90/91 | 85/88, median 9 s |
+
+Random drags last only 2.5–6 minutes and ramp up first, so the small ones end before the bias test
+has a minute of steady lean to average: the fixed-lie sweep above is the best case, this is the hard one.
+
+**Two fixes found by measuring failures, not by tuning:**
+1. *Gate before assigning.* The one-to-one claim↔track assignment minimised total distance over
+   all pairs, including hopeless ones; a plane without a confirmed track could "borrow" a neighbour's
+   track 20 km away and push the honest owner (30 m off) out. Out-of-gate pairs now all cost the same.
+   False alarms 6.2% → 0.8%.
+2. *Average the lean.* Noise points a new way each report; a drag always points the same way. The
+   mean of the last 12 matched residuals is tested with χ²₂ (threshold 25, calibrated on honest
+   traffic: 0.3% of honest planes ever cross it, 100% of 100 m lies). A broadcast that walks away
+   from its *own* radar track is now named a drag, not a ghost.
 
 ## How it works
 - **`core/imm.hpp`** — IMM filter mixing constant-velocity and ±2.9°/s coordinated-turn models,
@@ -53,9 +76,12 @@ honest false-alarm figure.
 - **`core/tracker.hpp`** — chi-square gating, coverage-aware misses, M-of-N confirmation,
   duplicate-track merging across radars.
 - **`py/trust.py`** — per-identity sequential likelihood-ratio test: H0 "a radar track is where
-  you claim" (d² ~ χ²₃) vs H1 "any match is coincidence"; plus a kinematic teleport check.
+  you claim" (d² ~ χ²₃) vs H1 "any match is coincidence"; a bias test on the mean of the last
+  12 residuals for small steady drags; plus a kinematic teleport check.
   Claims outside radar coverage are *unverifiable*, never penalised.
 - **`py/scenario.py`, `py/radar.py`** — realistic traffic, attacks with ground-truth labels, radar noise model.
+- **`py/exam.py`** — the random exam: plants fakes into any broadcast stream (sim or live) and marks
+  each one caught or missed; the detector never sees it.
 
 ## Run
 ```powershell
@@ -64,6 +90,14 @@ python -m venv .venv; .venv\Scripts\python -m pip install -r requirements.txt   
 .venv\Scripts\python py\test_py.py            # Python tests
 .venv\Scripts\python py\evaluate.py --runs 5  # full evaluation -> results/metrics.json
 .venv\Scripts\python py\drift_test.py --runs 5  # where drag-off detection breaks -> results/drift.json
+.venv\Scripts\python py\exam_eval.py --runs 10  # random exams -> results/exam.json
+```
+
+Or with Podman / Docker (builds the tracker on Linux and runs its tests during the build):
+```
+podman build -t crosscheck .
+podman run --rm -p 8000:8000 -p 8001:8001 crosscheck
+podman run --rm -p 8000:8000 -p 8001:8001 --env-file .env crosscheck --source live --attacks
 ```
 
 ## Live display (Crosscheck)
@@ -84,8 +118,15 @@ the server re-centres the whole pipeline. `?region=`, `?view=alerts` and `?sel=<
   fails (put `OPENSKY_CLIENT_ID` / `OPENSKY_CLIENT_SECRET` in `.env`, see `.env.example`, for 4,000 credits a day). Only the hub being
   watched is fetched, so more hubs cost no extra requests. Every snapshot is recorded to `recordings/`;
   `live_*` recordings older than 24 h are deleted automatically (rename one to keep it).
-- **`--attacks`** plants a ghost aircraft (after 60 s) and a drag-off spoof on a real aircraft
-  (after 90 s) into the broadcast stream; the simulated radars still see only the real traffic.
+- **`--attacks`** runs the random exam on live data (simulation always runs it): a scorecard
+  and a log of every planted fake. The simulated radars still see only the real traffic. Each run
+  prints its exam number; `--seed <n>` repeats that exam exactly.
+- **Why was this flagged?** Click a plane: the reason in plain words, how far the nearest radar plane
+  is (time-aligned), its trust over time, and a dashed line on the map from claim to radar.
+- **Rewind** the last 10 minutes: pause, scrub, play; red/yellow marks on the time bar are catches
+  and false alarms, and clicking one replays it from 20 s before.
+- **World dots** (live mode, OpenSky login): every airborne plane on Earth as a faint dot, refreshed
+  every 90 s (4 credits each, fits the 4,000/day budget). Display only, never tracked.
 
 ## Limitations (honest)
 - Radars are simulated; flat-scan timing, no terrain masking or radar horizon.
