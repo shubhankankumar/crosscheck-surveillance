@@ -9,11 +9,10 @@ import json
 from pathlib import Path
 
 import numpy as np
-from scipy.optimize import linear_sum_assignment
 
 from radar import Radar, TrackerProcess, scan_schedule
 from scenario import make_scenario
-from trust import TrustEngine
+from trust import TrustEngine, linear_sum_assignment
 
 MATCH_DIST = 3e3  # a confirmed track within 3 km of truth counts as tracking it
 

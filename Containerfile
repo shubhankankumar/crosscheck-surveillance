@@ -18,7 +18,10 @@ RUN mkdir bin \
 FROM docker.io/library/python:3.12-slim
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Libraries' own test folders and pip itself are never used at run time: drop them in the same layer.
+RUN pip install --no-cache-dir -r requirements.txt \
+ && find /usr/local/lib/python3.12/site-packages -depth -type d -name tests -exec rm -rf {} + \
+ && pip uninstall -y pip
 COPY --from=build /src/bin/tracker bin/tracker
 COPY py py
 COPY web web

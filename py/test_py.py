@@ -201,6 +201,18 @@ def test_drift_plant_moves_only_victim_after_onset():
             assert moved == 0 and c.label == "genuine"
 
 
+def test_assignment_finds_cheapest_pairing():
+    from itertools import permutations
+    from trust import linear_sum_assignment
+    rng = np.random.default_rng(0)
+    for n, m in [(1, 1), (3, 3), (2, 5), (5, 2), (4, 4)]:
+        C = np.round(rng.random((n, m)) * 9)  # rounding forces ties
+        rows, cols = linear_sum_assignment(C)
+        best = min(sum(C[i, j] for i, j in zip(range(n), perm)) if n <= m else sum(C[i, j] for j, i in zip(range(m), perm))
+                   for perm in permutations(range(max(n, m)), min(n, m)))
+        assert len(rows) == min(n, m) and C[rows, cols].sum() == best
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

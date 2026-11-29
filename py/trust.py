@@ -8,14 +8,13 @@ Each verifiable claim adds its log-likelihood ratio to a running score; the
 score maps to a trust probability. Claims outside radar coverage are
 "unverifiable" and leave the score untouched.
 """
+import math
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.optimize import linear_sum_assignment
-from scipy.stats import chi2
 
 ADSB_COV = np.diag([30.0, 30.0, 60.0]) ** 2   # claim noise assumed by the test (m^2)
-GATE = chi2.ppf(0.999, 3)                     # 16.27
+GATE = 16.266236196238129                     # chi-square(3) 99.9% point
 P_MATCH_GENUINE, P_MATCH_SPOOF = 0.90, 0.30  # chance a claim finds a track under H0 / H1
 LLR_MISS = np.log((1 - P_MATCH_GENUINE) / (1 - P_MATCH_SPOOF))
 LLR_TELEPORT = -4.0                           # claim stream jumps faster than any airliner
@@ -33,8 +32,52 @@ BIAS_GATE = 25.0                              # measured: 0.3% of honest planes 
 LLR_BIAS = -2.5                               # a matched report that sits consistently off counts against
 
 
+def chi2_3_pdf(x):
+    return math.sqrt(x / (2 * math.pi)) * math.exp(-x / 2)
+
+
+def chi2_3_cdf(x):
+    return math.erf(math.sqrt(x / 2)) - math.sqrt(2 * x / math.pi) * math.exp(-x / 2)
+
+
+def linear_sum_assignment(cost):
+    """Min-cost one-to-one pairing (Hungarian, shortest augmenting path); same output as scipy's."""
+    cost = np.asarray(cost, float)
+    if cost.shape[0] > cost.shape[1]:
+        c, r = linear_sum_assignment(cost.T)
+        order = np.argsort(r)
+        return r[order], c[order]
+    n, m = cost.shape
+    u, v = np.zeros(n + 1), np.zeros(m + 1)
+    p, way = np.zeros(m + 1, int), np.zeros(m + 1, int)  # p[j]: row (1-based) holding column j
+    for i in range(1, n + 1):
+        p[0], j0 = i, 0
+        minv, used = np.full(m + 1, np.inf), np.zeros(m + 1, bool)
+        while p[j0]:
+            used[j0] = True
+            i0 = p[j0]
+            cur = cost[i0 - 1] - u[i0] - v[1:]
+            free = ~used[1:]
+            better = free & (cur < minv[1:])
+            minv[1:][better], way[1:][better] = cur[better], j0
+            j1 = int(np.argmin(np.where(free, minv[1:], np.inf))) + 1
+            delta = minv[j1]
+            u[p[used]] += delta
+            v[used] -= delta
+            minv[1:][free] -= delta
+            j0 = j1
+        while j0:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+    cols = np.nonzero(p[1:])[0]
+    rows = p[1:][cols] - 1
+    order = np.argsort(rows)
+    return rows[order], cols[order]
+
+
 def llr_match(d2):
-    h0 = P_MATCH_GENUINE * chi2.pdf(d2, 3) / chi2.cdf(GATE, 3)
+    h0 = P_MATCH_GENUINE * chi2_3_pdf(d2) / chi2_3_cdf(GATE)
     h1 = P_MATCH_SPOOF / GATE
     return float(np.log(max(h0, 1e-300)) - np.log(h1))
 
