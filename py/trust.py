@@ -25,6 +25,12 @@ SCORE_LIM = 8.0                               # bounded score so an aircraft can
 ALERT_BELOW = 0.2                             # trust probability that raises an alert
 GRACE = 25.0                                  # s after entering coverage before misses count
 NEAR_TRACK = 15e3                             # unclaimed track this close => "offset", else "ghost"
+# Bias test: noise points a new way every report, a drag always points the same way. Averaging the last
+# BIAS_N matched residuals shrinks the noise and leaves a steady offset standing out.
+BIAS_N = 12
+BIAS_INFLATE = 1.0                            # residuals are correlated (tracker smoothing): widen the noise of the mean
+BIAS_GATE = 25.0                              # measured: 0.3% of honest planes ever cross it, 100% of 100 m lies
+LLR_BIAS = -2.5                               # a matched report that sits consistently off counts against
 
 
 def llr_match(d2):
@@ -41,6 +47,9 @@ class Identity:
     last_t: float = np.nan
     teleports: int = 0
     kind: str = ""          # current alert classification
+    res: list = field(default_factory=list)   # last BIAS_N matched (dx, dy, horizontal S 2x2)
+    bias_d2: float = 0.0                      # chi-square of the mean residual (0 until BIAS_N reports)
+    bias_m: float = 0.0                       # size of the mean horizontal residual (m)
     alert_t: float = np.nan  # first time an alert was raised
     history: list = field(default_factory=list)
 
@@ -53,7 +62,7 @@ class TrustEngine:
     def __init__(self, radars):
         self.radars = radars
         self.ids = {}
-        self.owned = {}  # track id -> last time a trusted identity matched it
+        self.owned = {}  # track id -> (last time a trusted identity matched it, that identity)
 
     def covered(self, p):
         return any(np.linalg.norm(p - r.pos) < r.max_range * 0.95 for r in self.radars)
@@ -67,6 +76,7 @@ class TrustEngine:
 
         # One-to-one claim<->track assignment, so a ghost cannot borrow a real aircraft's track.
         d2 = np.full((len(cov_ok), len(conf)), 1e6)
+        res = np.zeros((len(cov_ok), len(conf), 5))
         for i, c in enumerate(cov_ok):
             for j, tr in enumerate(conf):
                 dt = c.t - tr["t"]
@@ -74,9 +84,11 @@ class TrustEngine:
                 S = tr["cov"] + ADSB_COV + np.eye(3) * (15.0 * dt) ** 2  # coasting uncertainty
                 diff = c.pos - pred
                 d2[i, j] = diff @ np.linalg.solve(S, diff)
+                res[i, j] = (*diff[:2], S[0, 0], S[0, 1], S[1, 1])
         matched = {}
         if d2.size:
-            for i, j in zip(*linear_sum_assignment(np.minimum(d2, 1e6))):
+            # Out-of-gate pairs all cost the same, so a far-off pairing can never push out a real in-gate match.
+            for i, j in zip(*linear_sum_assignment(np.where(d2 < GATE, d2, 1e6))):
                 if d2[i, j] < GATE:
                     matched[i] = (d2[i, j], j)
 
@@ -85,9 +97,12 @@ class TrustEngine:
             if np.isnan(st.first_covered):
                 st.first_covered = c.t
             if i in matched:
-                st.score += llr_match(matched[i][0])
+                d2m, j = matched[i]
+                st.res = (st.res + [res[i, j]])[-BIAS_N:]
+                self._bias(st)
+                st.score += LLR_BIAS if st.bias_d2 > BIAS_GATE else llr_match(d2m)
                 if st.trust > 0.5:
-                    self.owned[conf[matched[i][1]]["id"]] = c.t
+                    self.owned[conf[j]["id"]] = (c.t, c.icao)
             elif c.t - st.first_covered > GRACE:
                 st.score += LLR_MISS
             st.score = float(np.clip(st.score, -SCORE_LIM, SCORE_LIM))
@@ -97,13 +112,24 @@ class TrustEngine:
                 if st.teleports >= 2:
                     st.kind = "clone"
                 else:
-                    # A track no trusted broadcast has claimed for 30 s is an aircraft without a voice.
+                    # A track no other trusted broadcast has claimed for 30 s is an aircraft without a voice; if it
+                    # was this identity's own track, the broadcast has walked away from its plane: a drag.
                     near = [np.linalg.norm(c.pos[:2] - tr["pos"][:2]) for tr in conf
-                            if c.t - self.owned.get(tr["id"], -np.inf) > 30.0]
+                            if self.owned.get(tr["id"], (-np.inf, c.icao))[1] == c.icao
+                            or c.t - self.owned[tr["id"]][0] > 30.0]
                     st.kind = "offset" if near and min(near) < NEAR_TRACK else "ghost"
             elif st.trust > 0.5:
                 st.kind = ""
             st.history.append((c.t, st.trust))
+
+    @staticmethod
+    def _bias(st):
+        if len(st.res) < BIAS_N:
+            return
+        r = np.array(st.res)
+        m = r[:, :2].mean(axis=0)
+        C = np.array([[r[:, 2].sum(), r[:, 3].sum()], [r[:, 3].sum(), r[:, 4].sum()]]) / BIAS_N ** 2 * BIAS_INFLATE
+        st.bias_d2, st.bias_m = float(m @ np.linalg.solve(C, m)), float(np.hypot(*m))
 
     def _kinematics(self, c):
         st = self.ids.setdefault(c.icao, Identity())
@@ -116,5 +142,6 @@ class TrustEngine:
     def verdicts(self):
         # Never inside radar cover = never checked: no score, not the honest-traffic prior.
         return {icao: {"trust": None if np.isnan(s.first_covered) else round(s.trust, 3), "alert": s.kind or None,
+                       "bias_m": round(s.bias_m) if len(s.res) >= BIAS_N else None,
                        "alert_t": None if np.isnan(s.alert_t) else s.alert_t}
                 for icao, s in self.ids.items()}

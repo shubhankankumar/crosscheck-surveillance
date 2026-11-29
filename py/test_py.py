@@ -55,11 +55,27 @@ def test_ghost_beside_honest_traffic_is_ghost():
     assert v["GHOST"]["alert"] == "ghost", v["GHOST"]
 
 
+def test_steady_small_offset_is_caught_noise_is_not():
+    # A 150 m lean passes every single gate check, but never averages out; random 150 m noise does.
+    eng, rng = TrustEngine([Radar(1, np.zeros(3))]), np.random.default_rng(0)
+    a, b = [40e3, 0, 9e3], [0, 40e3, 9e3]
+    for k in range(40):
+        t = 5.0 * k
+        trs = [track(1, a), track(2, b)]
+        for tr in trs:
+            tr["t"], tr["cov"] = t, np.eye(3) * 40.0 ** 2
+        eng.process([Claim(t, "NOISY", np.array(a) + rng.normal(0, 60, 3)),
+                     Claim(t, "LEAN", np.array(b) + [150, 0, 0] + rng.normal(0, 20, 3))], trs)
+    v = eng.verdicts()
+    assert v["NOISY"]["alert"] is None and v["NOISY"]["trust"] > 0.9, v["NOISY"]
+    assert v["LEAN"]["alert"] == "offset" and 120 < v["LEAN"]["bias_m"] < 180, v["LEAN"]
+
+
 def test_unverifiable_outside_coverage():
     eng = TrustEngine([Radar(1, np.zeros(3), max_range=100e3)])
     for k in range(20):
         eng.process([Claim(5.0 * k, "FAR", np.array([500e3, 0, 9e3]))], [])
-    assert "FAR" not in eng.verdicts() or eng.verdicts()["FAR"] == {"trust": None, "alert": None, "alert_t": None}
+    assert "FAR" not in eng.verdicts() or eng.verdicts()["FAR"] == {"trust": None, "alert": None, "bias_m": None, "alert_t": None}
 
 
 def test_adsbfi_converts_to_opensky_units():
