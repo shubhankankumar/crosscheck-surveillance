@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {
   view: params.get("view") === "alerts" ? "alerts" : "all", sel: params.get("sel"), region: params.get("region"),
-  regions: [], frame: null, connected: false, ws: null,
+  regions: [], frame: null, world: [], connected: false, ws: null,
 };
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const css = getComputedStyle(document.documentElement);
@@ -84,7 +84,7 @@ function initMap() {
     map = new maplibregl.Map({
       container: "map",
       style: "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
-      center: [-77.04, 38.85], zoom: 6.4, minZoom: 3, maxZoom: 12,
+      center: [-77.04, 38.85], zoom: 6.4, minZoom: 1.5, maxZoom: 12,
       attributionControl: { compact: false },
       dragRotate: false, pitchWithRotate: false,
     });
@@ -93,7 +93,10 @@ function initMap() {
     map.on("error", (e) => console.error(e.error || e));
     map.on("load", () => {
       map.addImage("plane", planeIcon(), { sdf: true, pixelRatio: 2 });
-      for (const id of ["cover", "radars", "tracks", "planes"]) map.addSource(id, { type: "geojson", data: fc([]) });
+      for (const id of ["world", "cover", "radars", "tracks", "planes"]) map.addSource(id, { type: "geojson", data: fc([]) });
+      // Every airborne plane on Earth (OpenSky, live mode only): faint context under the tracked region.
+      map.addLayer({ id: "world", type: "circle", source: "world", paint: {
+        "circle-radius": ["interpolate", ["linear"], ["zoom"], 2, 1.3, 8, 2.5], "circle-color": col["--color-muted"], "circle-opacity": 0.75 } });
       map.addLayer({ id: "cover-fill", type: "fill", source: "cover", paint: { "fill-color": col["--color-accent"], "fill-opacity": 0.04 } });
       map.addLayer({ id: "cover-line", type: "line", source: "cover",
         paint: { "line-color": col["--color-accent"], "line-width": 1.5, "line-opacity": 0.5, "line-dasharray": [3, 2] } });
@@ -119,6 +122,7 @@ function initMap() {
       map.on("mouseenter", "planes", () => { map.getCanvas().style.cursor = "pointer"; });
       map.on("mouseleave", "planes", () => { map.getCanvas().style.cursor = ""; });
       mapReady = true;
+      drawWorld();
       if (state.frame) drawMap(state.frame);
     });
   } catch (err) {
@@ -168,6 +172,10 @@ function drawMap(f) {
     el.dataset.kind = kind;
   }
   for (const [k, m] of tags) if (!want.has(k)) { m.remove(); tags.delete(k); }
+}
+
+function drawWorld() {
+  if (mapReady) map.getSource("world").setData(fc(state.world.map(([lon, lat]) => point(lon, lat, {}))));
 }
 
 // ---------- regions ----------
@@ -337,6 +345,7 @@ function connect() {
   ws.onmessage = (m) => {
     let msg;
     try { msg = JSON.parse(m.data); } catch { return; }
+    if (msg.world) { state.world = msg.world; return drawWorld(); }
     if (msg.regions) {
       state.regions = msg.regions;
       // A shared link names a region: ask the server for it.

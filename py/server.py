@@ -41,6 +41,9 @@ REGIONS = {
     "ams": ("Amsterdam", 52.31, 4.76, "Europe"), "fra": ("Frankfurt", 50.03, 8.57, "Europe"),
 }
 KEEP_HOURS = 24  # live recordings older than this are deleted (rename one to keep it)
+# A whole-world OpenSky call costs 4 credits; 4000/day allows one every 86 s, so 90 s leaves room for fallbacks.
+WORLD_EVERY = 90
+_token = {"value": None, "exp": 0}
 
 
 def load_env(path=ROOT / ".env"):
@@ -98,23 +101,10 @@ class LiveSource:
             self.snaps = None
             (ROOT / "recordings").mkdir(exist_ok=True)
             self.rec = open(ROOT / "recordings" / time.strftime("live_%Y%m%d_%H%M%S.jsonl"), "a")
-        self.token, self.token_exp = None, 0
         self.clock_start = time.monotonic()
 
     def now(self):
         return time.monotonic() - self.clock_start
-
-    def _auth(self):
-        cid, sec = os.environ.get("OPENSKY_CLIENT_ID"), os.environ.get("OPENSKY_CLIENT_SECRET")
-        if not cid or not sec:
-            return {}
-        if time.time() > self.token_exp - 60:
-            r = requests.post(TOKEN_URL, data={"grant_type": "client_credentials", "client_id": cid,
-                                               "client_secret": sec}, timeout=20)
-            r.raise_for_status()
-            j = r.json()
-            self.token, self.token_exp = j["access_token"], time.time() + j.get("expires_in", 1800)
-        return {"Authorization": f"Bearer {self.token}"}
 
     def _fetch(self):
         try:
@@ -149,7 +139,7 @@ class LiveSource:
     def _fetch_opensky(self):
         box = dict(lamin=self.lat - BOX_DEG, lamax=self.lat + BOX_DEG,
                    lomin=self.lon - BOX_DEG * 1.5, lomax=self.lon + BOX_DEG * 1.5)
-        r = requests.get(OPENSKY, params=box, headers=self._auth(), timeout=30)
+        r = requests.get(OPENSKY, params=box, headers=opensky_auth(), timeout=30)
         if r.status_code == 429:
             raise RuntimeError("OpenSky rate limit reached - use --source replay")
         r.raise_for_status()
@@ -217,6 +207,44 @@ class LiveSource:
         while self.injected and self.injected[0].t <= t:
             out.append(self.injected.pop(0))
         return out
+
+
+def opensky_auth():
+    """Bearer header from the .env OpenSky login (token cached until shortly before it expires); {} if none."""
+    cid, sec = os.environ.get("OPENSKY_CLIENT_ID"), os.environ.get("OPENSKY_CLIENT_SECRET")
+    if not cid or not sec:
+        return {}
+    if time.time() > _token["exp"] - 60:
+        r = requests.post(TOKEN_URL, data={"grant_type": "client_credentials", "client_id": cid,
+                                           "client_secret": sec}, timeout=20)
+        r.raise_for_status()
+        j = r.json()
+        _token["value"], _token["exp"] = j["access_token"], time.time() + j.get("expires_in", 1800)
+    return {"Authorization": f"Bearer {_token['value']}"}
+
+
+def world_dots(states):
+    """Airborne aircraft as [lon, lat] pairs, rounded to ~1 km: display only, never tracked."""
+    return [[round(s[5], 2), round(s[6], 2)] for s in states or []
+            if s[5] is not None and s[6] is not None and not s[8]]
+
+
+async def world_forever(clients, last):
+    """Every WORLD_EVERY s fetch every aircraft on Earth from OpenSky and push the dots to all viewers."""
+    while True:
+        wait = WORLD_EVERY
+        try:
+            r = await asyncio.to_thread(lambda: requests.get(OPENSKY, headers=opensky_auth(), timeout=60))  # login off the event loop
+            if r.status_code == 429:  # out of credits: OpenSky says when to come back
+                wait = max(wait, int(r.headers.get("X-Rate-Limit-Retry-After-Seconds", 3600)))
+                print(f"world dots paused {wait // 60} min: OpenSky credits used up")
+            else:
+                r.raise_for_status()
+                last["msg"] = json.dumps({"world": world_dots(r.json().get("states"))}, separators=(",", ":"))
+                broadcast(clients, last["msg"])
+        except Exception as e:  # dots are decoration: keep the regional picture running
+            print(f"world dots fetch failed: {e}")
+        await asyncio.sleep(wait)
 
 
 def serve_static(port):
@@ -349,7 +377,7 @@ async def main():
 
     radars, clients = default_radars(), set()
     # shortcut: one region for everyone connected (any viewer's pick moves all), fine for a single-user demo
-    want = {"region": a.region}
+    want, world = {"region": a.region}, {"msg": None}
     hello = json.dumps({"regions": [{"id": k, "name": n, "area": ar} for k, (n, _, _, ar) in REGIONS.items()]
                         if a.source != "replay" else []})
 
@@ -357,6 +385,8 @@ async def main():
         clients.add(ws)
         try:
             await ws.send(hello)
+            if world["msg"]:
+                await ws.send(world["msg"])
             async for m in ws:
                 try:
                     rid = json.loads(m).get("region")
@@ -369,6 +399,10 @@ async def main():
 
     serve_static(a.port)
     asyncio.create_task(prune_forever())
+    if a.source == "live" and os.environ.get("OPENSKY_CLIENT_ID"):
+        asyncio.create_task(world_forever(clients, world))
+    elif a.source == "live":
+        print("world dots off: add OPENSKY_CLIENT_ID/SECRET to .env")
     async with serve(handler, "127.0.0.1", a.port + 1):
         print(f"open http://localhost:{a.port}   (source: {a.source})")
         while True:

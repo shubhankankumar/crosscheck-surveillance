@@ -116,6 +116,14 @@ def test_prune_deletes_only_old_live_recordings():
         assert not old.exists() and new.exists() and sample.exists()
 
 
+def test_world_dots_keep_only_airborne_positions():
+    from server import world_dots
+    st = [["a", "", None, 0, 0, 1.234, 5.678, 9e3, False],   # flying: kept, rounded
+          ["b", "", None, 0, 0, 2.0, 3.0, None, True],        # on the ground: dropped
+          ["c", "", None, 0, 0, None, None, 9e3, False]]      # no position: dropped
+    assert world_dots(st) == [[1.23, 5.68]] and world_dots(None) == []
+
+
 def test_drift_plant_moves_only_victim_after_onset():
     from drift_test import plant
     from scenario import make_scenario
