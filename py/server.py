@@ -227,9 +227,15 @@ async def world_forever(clients, last):
         await asyncio.sleep(wait)
 
 
-def serve_static(port):
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(ROOT / "web"))
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+class NoCacheHandler(http.server.SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-cache")  # revalidate, so an updated page is never served stale
+        super().end_headers()
+
+
+def serve_static(host, port):
+    handler = functools.partial(NoCacheHandler, directory=str(ROOT / "web"))
+    httpd = http.server.ThreadingHTTPServer((host, port), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
 
@@ -283,7 +289,7 @@ def frame_msg(t, frame, radars, tracks, verdicts, src, latency, last_claim, plan
                                 "near": None if gap is None else [round(float(near_lla[1][k]), 5), round(float(near_lla[0][k]), 5)],
                                 "planted": planted.get(icao),  # answer key: which fakes we planted
                                 "test": exam.status(icao) if exam else None,  # active | caught | missed
-                                "trust": vd["trust"], "alert": vd["alert"],
+                                "trust": vd["trust"], "alert": vd["alert"], "bias_m": vd.get("bias_m"),
                                 "alert_t": vd["alert_t"] if vd["alert"] else None})
     return json.dumps(msg)
 
@@ -382,7 +388,8 @@ async def main():
     ap.add_argument("--attacks", action="store_true", help="run the random exam (planted fakes) on live data")
     ap.add_argument("--speed", type=float, default=2.0, help="sim playback speed")
     ap.add_argument("--seed", type=int, help="repeat an exam exactly (default: a new random one)")
-    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--port", type=int, default=8000, help="page port; the live feed uses port + 1")
+    ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 inside a container; keep the default otherwise")
     a = ap.parse_args()
     load_env()
     if a.source == "replay" and not a.file:
@@ -410,13 +417,13 @@ async def main():
         finally:
             clients.discard(ws)
 
-    serve_static(a.port)
+    serve_static(a.host, a.port)
     asyncio.create_task(prune_forever())
     if a.source == "live" and os.environ.get("OPENSKY_CLIENT_ID"):
         asyncio.create_task(world_forever(clients, world))
     elif a.source == "live":
         print("world dots off: add OPENSKY_CLIENT_ID/SECRET to .env")
-    async with serve(handler, "127.0.0.1", a.port + 1):
+    async with serve(handler, a.host, a.port + 1):
         print(f"open http://localhost:{a.port}   (source: {a.source})")
         while True:
             await run_region(a, want["region"], want, radars, clients)

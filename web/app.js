@@ -344,7 +344,7 @@ function renderTime() {
   range.value = Math.max(0, i);
   range.disabled = n < 2;
   const behind = n ? state.frame.t - state.buf[Math.max(0, i)].f.t : 0;
-  const label = live ? "Live" : `${clock(behind)} behind live`;
+  const label = live ? (state.connected ? "Live" : "Last picture") : `${clock(behind)} behind live`;
   $("t-label").textContent = label;
   range.setAttribute("aria-valuetext", label);
   $("t-play").textContent = live || state.playing ? "Pause" : "Play";
@@ -387,10 +387,13 @@ function remember(f) {
 function why(a, kind) {
   const gap = a.gap == null ? null : dist(a.gap);
   if (a.alert === "ghost") return "Radar sees no plane where it says it is" + (gap ? `. The closest radar plane is ${gap} away.` : ", or anywhere near.");
+  if (a.alert === "offset" && a.gap != null && a.gap < 300 && a.bias_m != null)
+    return `Its broadcast sits on average ${dist(a.bias_m)} to one side of the radar plane, report after report. Random error would average out; a steady lean like this is a drag.`;
   if (a.alert === "offset") return `Radar sees an unidentified plane ${gap || "nearby"} from where this one says it is. It looks like a real plane whose broadcast was pushed off course.`;
   if (a.alert === "clone") return "This identity is broadcast from two places at once: its reports jump further than any plane can fly.";
   if (a.trust == null) return "It's outside radar range, so nothing can be checked yet.";
-  if (kind === "verified") return `Radar sees a plane ${gap || "right"} from where it says it is: within normal GPS and radar error.`;
+  if (a.trust > 0.9) return `Radar sees a plane ${gap || "right"} from where it says it is: within normal GPS and radar error.` +
+    (a.bias_m != null ? ` Averaged over its last 12 reports, it leans ${dist(a.bias_m)}, which is noise, not a drag.` : "");
   return "Radar hasn't confirmed it yet: it's new, near the edge of range, or radar keeps missing it.";
 }
 
@@ -405,7 +408,8 @@ function renderDetail(f) {
   $("detail-why").textContent = why(a, kind);
   $("detail-key").hidden = !a.planted;
   $("detail-key").textContent = a.planted ? `Answer key: we planted this as ${ATTACK[a.planted]}` +
-    (a.test === "missed" ? ". The detector never flagged it." : a.test === "caught" || a.alert ? ", and the detector caught it." : ". Still waiting to see if it gets caught.") : "";
+    (a.test === "missed" ? ". The detector never flagged it." : a.alert ? ", and the detector caught it."
+      : a.test === "caught" ? ". The detector caught it; the fake has since ended and the broadcast is honest again." : ". Still waiting to see if it gets caught.") : "";
   $("d-trust").textContent = a.trust == null ? "Not checked" : `${Math.round(a.trust * 100)}%`;
   $("d-gap").textContent = a.gap == null ? "None in range" : dist(a.gap);
   $("d-level").textContent = level(a.alt);
@@ -448,7 +452,9 @@ function drawSpark(h, now) {
   };
   svg.onpointerleave = () => { $("spark-tip").hidden = true; $("spark-dot").setAttribute("cx", -10); };
 }
-$("detail-close").addEventListener("click", () => { state.sel = null; setUrl(); render(); });
+const closeDetail = () => { state.sel = null; setUrl(); render(); };
+$("detail-close").addEventListener("click", closeDetail);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.sel) closeDetail(); });
 
 function renderExam(x) {
   $("exam").hidden = !x;

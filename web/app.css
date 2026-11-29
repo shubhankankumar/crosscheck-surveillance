@@ -6,7 +6,7 @@
 @import url("./tokens.css");
 @import url("./base.css");
 
-body { height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr); font-variant-numeric: tabular-nums; }
+body { height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); font-variant-numeric: tabular-nums; }
 ::selection { background: var(--color-accent-2); color: var(--color-ink); }
 
 /* ---------- bar ---------- */
@@ -107,7 +107,7 @@ body { height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr); f
 .detail-verdict { font-size: var(--text-sm); }
 .detail-why { font-size: var(--text-md); line-height: 1.45; color: var(--color-ink); }
 .detail-key { font-size: var(--text-sm); color: var(--color-ink-2); padding-left: var(--space-sm); border-left: var(--rule-bar) solid var(--color-error); }
-.detail-figs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; border-block: var(--rule-hair) solid var(--color-rule); }
+.detail-figs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-sm); margin: 0; border-block: var(--rule-hair) solid var(--color-rule); }
 .detail-figs div { padding: var(--space-xs) 0; display: grid; gap: var(--space-3xs); align-content: start; }
 .detail-figs dt { font-size: var(--text-xs); color: var(--color-muted); }
 .detail-figs dd { margin: 0; font-weight: 800; font-size: var(--text-md); }
