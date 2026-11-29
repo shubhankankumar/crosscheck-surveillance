@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="darkreader-lock"><!-- a bright map on purpose: stop Dark Reader darkening it -->
+  <title>Crosscheck</title>
+  <meta name="description" content="Live air picture that checks every aircraft broadcast against independent radar.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Chivo+Mono:wght@400;500;800&display=swap" rel="stylesheet">
+  <link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+  <link href="app.css" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <span class="wordmark">Crosscheck</span>
+    <div class="regions" id="regions" role="group" aria-label="Region"></div>
+    <p class="bar-status" id="status" role="status">Connecting to the tracker</p>
+    <dl class="bar-figs">
+      <div><dt>Clock</dt><dd class="num" id="clock"></dd></div>
+      <div><dt>Tracker time per scan</dt><dd class="num" id="latency"></dd></div>
+    </dl>
+  </header>
+
+  <main class="layout">
+    <section class="map" aria-label="Air picture">
+      <div id="map" class="map-canvas"></div>
+      <p class="map-fallback" id="map-fallback" hidden>The map could not load. The list on the right still updates.</p>
+      <noscript><p class="map-fallback">Crosscheck needs JavaScript to draw the map and receive radar scans.</p></noscript>
+      <ul class="legend" aria-label="Map key">
+        <li><span class="key key--verified" aria-hidden="true"></span>Verified</li>
+        <li><span class="key key--unconfirmed" aria-hidden="true"></span>Unconfirmed</li>
+        <li><span class="key key--caught" aria-hidden="true"></span>Planted fake, caught</li>
+        <li><span class="key key--planted" aria-hidden="true"></span>Planted fake, not caught yet</li>
+        <li><span class="key key--false" aria-hidden="true"></span>False alarm</li>
+        <li><span class="key key--track" aria-hidden="true"></span>Radar sees something here</li>
+      </ul>
+    </section>
+
+    <aside class="panel" aria-label="Aircraft check">
+      <section class="statement" id="statement" aria-live="polite">
+        <h1 id="statement-text">Waiting for the first radar sweep.</h1>
+        <p class="statement-meta" id="statement-meta">Three radars sweep every four to six seconds.</p>
+      </section>
+
+      <dl class="stats">
+        <div><dt>Reported</dt><dd class="figure" id="s-reported"></dd><p class="stat-help">Planes that told us where they are</p></div>
+        <div><dt>Verified</dt><dd class="figure" id="s-verified"></dd><p class="stat-help">Our radar sees them where they say</p></div>
+        <div><dt>Planted</dt><dd class="figure" id="s-planted"></dd><p class="stat-help">Fakes we added on purpose, to test it</p></div>
+        <div><dt>Unconfirmed</dt><dd class="figure" id="s-unconfirmed"></dd><p class="stat-help">Real planes our radar cannot confirm</p></div>
+      </dl>
+      <p class="scoreline" id="scoreline"></p>
+
+      <div class="ledger-head">
+        <h2>Every aircraft</h2>
+        <div class="toggle" role="group" aria-label="Show">
+          <button type="button" class="toggle-btn" data-view="all" aria-pressed="true">All</button>
+          <button type="button" class="toggle-btn" data-view="alerts" aria-pressed="false">Flagged</button>
+        </div>
+      </div>
+
+      <div class="ledger-state" id="ledger-state">
+        <div class="skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+        <p class="visually-hidden">Loading aircraft</p>
+      </div>
+
+      <table class="ledger" id="ledger" hidden>
+        <caption class="visually-hidden">Aircraft, flagged ones first</caption>
+        <thead>
+          <tr><th scope="col">Aircraft</th><th scope="col">Trust</th><th scope="col">Verdict</th><th scope="col" class="num">Level</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p class="credit" id="credit" hidden>Flight data from <a href="https://adsb.fi" target="_blank" rel="noopener">adsb.fi</a></p>
+    </aside>
+  </main>
+</body>
+</html>
