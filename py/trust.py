@@ -23,12 +23,19 @@ PRIOR = np.log(0.9 / 0.1)                     # most traffic is honest
 SCORE_LIM = 8.0                               # bounded score so an aircraft can recover
 ALERT_BELOW = 0.2                             # trust probability that raises an alert
 GRACE = 25.0                                  # s after entering coverage before misses count
+# Silent this long, the radar has lost the plane too (and our simulated radars only see what the feed reports):
+# when it speaks again it gets the same grace as a plane entering cover, while the radar picks it up again.
+REACQUIRE = 60.0
 NEAR_TRACK = 15e3                             # unclaimed track this close => "offset", else "ghost"
-# Bias test: noise points a new way every report, a drag always points the same way. Averaging the last
-# BIAS_N matched residuals shrinks the noise and leaves a steady offset standing out.
+# Bias test: GPS noise points a new way every report, a drag always points the same way. Averaging the last
+# BIAS_N matched residuals shrinks the GPS noise and leaves a steady offset standing out. The radar track's own
+# error does NOT shrink: it is smoothed over the same minute (and a track lags a plane that speeds up or slows
+# down, by 100-500 m far from the radars on live traffic). So the GPS noise is divided by N, the track's is not:
+# only BIAS_TRACK of it is assumed to survive the minute's averaging. Calibrated on live traffic, not the sim
+# (simulated planes never change speed): at 0.5 no honest plane crossed the gate, at 0.25 2% did.
 BIAS_N = 12
-BIAS_INFLATE = 1.0                            # residuals are correlated (tracker smoothing): widen the noise of the mean
-BIAS_GATE = 25.0                              # measured: 0.3% of honest planes ever cross it, 100% of 100 m lies
+BIAS_TRACK = 0.5
+BIAS_GATE = 13.8                              # chi-square(2) 99.9% point
 LLR_BIAS = -2.5                               # a matched report that sits consistently off counts against
 
 
@@ -90,7 +97,7 @@ class Identity:
     last_t: float = np.nan
     teleports: int = 0
     kind: str = ""          # current alert classification
-    res: list = field(default_factory=list)   # last BIAS_N matched (dx, dy, horizontal S 2x2)
+    res: list = field(default_factory=list)   # last BIAS_N matched (dx, dy, horizontal track+coast cov 2x2)
     bias_d2: float = 0.0                      # chi-square of the mean residual (0 until BIAS_N reports)
     bias_m: float = 0.0                       # size of the mean horizontal residual (m)
     alert_t: float = np.nan  # first time an alert was raised
@@ -144,7 +151,7 @@ class TrustEngine:
             for i, j in zip(*linear_sum_assignment(np.where(gate, d2, 1e6)[np.ix_(rows, cols)])):
                 i, j = int(rows[i]), int(cols[j])
                 if gate[i, j]:
-                    matched[i] = (d2[i, j], j, (*diff[i, j, :2], S[i, j, 0, 0], S[i, j, 0, 1], S[i, j, 1, 1]))
+                    matched[i] = (d2[i, j], j, (*diff[i, j, :2], S[i, j, 0, 0] - ADSB_COV[0, 0], S[i, j, 0, 1], S[i, j, 1, 1] - ADSB_COV[1, 1]))
 
         for i, c in enumerate(cov_ok):
             st = self.ids.setdefault(c.icao, Identity())
@@ -180,14 +187,16 @@ class TrustEngine:
     def _bias(st):
         if len(st.res) < BIAS_N:
             return
-        # Mean residual m and its covariance C = sum(S) / N^2; m' C^-1 m written out for 2x2 (runs per report).
-        mx, my, a, b, c = (sum(col) for col in zip(*st.res))
-        mx, my, k = mx / BIAS_N, my / BIAS_N, BIAS_INFLATE / BIAS_N ** 2
-        a, b, c = a * k, b * k, c * k
+        # Mean residual m; its covariance C = BIAS_TRACK * mean track cov + GPS cov / N.
+        # m' C^-1 m written out for 2x2 (runs per report).
+        mx, my, a, b, c = (sum(col) / BIAS_N for col in zip(*st.res))
+        a, b, c = a * BIAS_TRACK + ADSB_COV[0, 0] / BIAS_N, b * BIAS_TRACK, c * BIAS_TRACK + ADSB_COV[1, 1] / BIAS_N
         st.bias_d2, st.bias_m = float((c * mx * mx - 2 * b * mx * my + a * my * my) / (a * c - b * b)), math.hypot(mx, my)
 
     def _kinematics(self, c):
         st = self.ids.setdefault(c.icao, Identity())
+        if c.t - st.last_t > REACQUIRE:
+            st.first_covered = np.nan  # grace restarts at its next report inside cover
         if st.last_pos is not None and c.t - st.last_t > 0.2:
             if np.linalg.norm(c.pos - st.last_pos) / (c.t - st.last_t) > MAX_SPEED:
                 st.teleports += 1

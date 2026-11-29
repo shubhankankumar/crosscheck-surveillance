@@ -84,7 +84,9 @@ def test_adsbfi_converts_to_opensky_units():
         {"hex": "abc123", "flight": "TEST1 ", "lat": 38.9, "lon": -77.0, "alt_baro": 10000, "alt_geom": 10100,
          "gs": 400, "track": 90.0, "geom_rate": 1000, "seen_pos": 2.0},
         {"hex": "def456", "lat": 38.8, "lon": -77.1, "alt_baro": "ground", "gs": 10, "track": 0, "seen_pos": 1.0},
-        {"hex": "nopos", "alt_baro": 30000}]}
+        {"hex": "nopos", "alt_baro": 30000},
+        {"hex": "mlat01", "type": "mlat", "lat": 38.7, "lon": -77.2, "alt_baro": 3000, "gs": 90, "track": 10,
+         "seen_pos": 1.0}]}  # position worked out by receivers, not broadcast: not a claim
 
     class R:
         def raise_for_status(self): pass
@@ -114,6 +116,16 @@ def test_clean_state_rejects_bad_network_data():
         r = clean_state(s, 1000.0)
         assert (r is None) != (k == 1) and (k != 1 or len(r[1]) == 16), (k, v)  # a long callsign is cut, not dropped
     assert clean_state(good[:5], 1000.0) is None and clean_state(None, 1000.0) is None
+    assert clean_state(good + [None, False, 2], 1000.0) is None and clean_state(good + [None, False, 0], 1000.0)  # 2 = MLAT
+
+
+def test_grace_restarts_after_long_silence():
+    eng = TrustEngine([Radar(1, np.zeros(3))])
+    for t in (0.0, 5.0, 40.0):  # in cover, never seen by radar: misses count once the 25 s grace is over
+        eng.process([Claim(t, "A", np.array([1e3, 0, 9e3]))], [])
+    before = eng.ids["A"].score
+    eng.process([Claim(200.0, "A", np.array([1e3, 0, 9e3]))], [])  # back after 160 s of silence
+    assert eng.ids["A"].first_covered == 200.0 and eng.ids["A"].score == before
 
 
 def test_trust_forgets_planes_long_gone():

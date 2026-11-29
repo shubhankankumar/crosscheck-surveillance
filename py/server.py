@@ -47,6 +47,8 @@ REGIONS = {
 KEEP_HOURS = 24  # live recordings older than this are deleted (rename one to keep it)
 # A whole-world OpenSky call costs 4 credits; 4000/day allows one every 86 s, so 90 s leaves room for fallbacks.
 WORLD_EVERY = 90
+RADAR_DELAY = 20.0     # s the live radar picture runs behind the feed (see LiveSource)
+JUDGE_AFTER = 60.0     # s of radar picture before broadcasts are judged: tracks for every plane must form first
 MAX_VIEWERS = 32       # open page connections; each one costs a copy of every frame
 FORGET_AFTER = 600     # s without a report before a plane's memory is dropped
 _token = {"value": None, "exp": 0}
@@ -63,13 +65,41 @@ def throttle(name, gap):
         time.sleep(wait)
 
 
+# adsb.fi position sources an aircraft broadcast itself. The rest (mlat: worked out by ground receivers from signal
+# timing, tisb: relayed ground radar, mode_s: no position) are not claims, so there is nothing of theirs to check.
+# Around London they are a quarter of all planes, mostly light aircraft and helicopters with late, jumpy positions.
+BROADCAST = {"adsb_icao", "adsb_icao_nt", "adsb_other", "adsr_icao", "adsr_other"}
+
+
+def adsbfi_snapshot(j):
+    """adsb.fi aircraft that broadcast their own position, as OpenSky state vectors (one format for ingest and
+    recordings; index 16 = position source 0, ADS-B)."""
+    now = j["now"] / 1000
+    states = []
+    for a in j.get("ac") or []:
+        try:  # one malformed aircraft is skipped, not the whole snapshot
+            if "lat" not in a or "seen_pos" not in a or a.get("type", "adsb_icao") not in BROADCAST:
+                continue
+            ground = a.get("alt_baro") == "ground"
+            alt = a.get("alt_geom", a.get("alt_baro"))
+            alt = None if ground or alt is None else alt * 0.3048            # ft -> m
+            rate = a.get("geom_rate", a.get("baro_rate"))
+            states.append([a["hex"], a.get("flight", ""), None, now - a["seen_pos"], now, a["lon"], a["lat"], alt,
+                           ground, a["gs"] * 0.514444 if "gs" in a else None,  # kt -> m/s
+                           a.get("track"), rate * 0.00508 if rate is not None else None, None, alt,  # ft/min -> m/s
+                           None, False, 0])
+        except (TypeError, KeyError, AttributeError):
+            continue
+    return {"time": int(now), "states": states, "feed": "adsb.fi"}
+
+
 def clean_state(s, now):
     """One OpenSky-format state (from the network or a recording) -> (icao, cs, tpos, lat, lon, alt, spd, trk, vr),
     or None if it is on the ground, incomplete, not a number or impossible. Network data is untrusted: a single
     NaN reaching the tracker would stop it."""
     try:
-        if s[8]:
-            return None  # on the ground
+        if s[8] or (len(s) > 16 and s[16] not in (0, None)):
+            return None  # on the ground, or a position the aircraft did not broadcast (OpenSky: 2 = MLAT)
         icao, cs = str(s[0])[:16], str(s[1] or "").strip()[:16]
         tpos, lon, lat, alt, spd, trk = (float(v) for v in (s[3], s[5], s[6], s[13] if s[13] is not None else s[7],
                                                               s[9], s[10]))
@@ -120,12 +150,15 @@ class SimSource:
 
 class LiveSource:
     """Live adsb.fi aircraft (OpenSky as fallback), recorded to JSONL; or a recording replayed at its own pace.
-    Truth for the simulated radars = each aircraft's last report extrapolated along its velocity."""
+    Truth for the simulated radars = each aircraft's path through its reports. The picture runs RADAR_DELAY behind
+    the feed so that most moments sit between two reports: the path curves through both (cubic, using each report's
+    velocity) instead of running straight ahead from the last one, which is 1-2 km wrong after 15 s of a turn and
+    made the radar see planes where none were."""
 
     def __init__(self, frame, lat, lon, interval, replay=None, attacks=False):
-        self.name = ("Replay" if replay else "Live") + (" with planted fakes" if attacks else "")
+        self.name = ("Replay" if replay else "Live") + (" with planted fakes" if attacks else "") +             f", radar {RADAR_DELAY:.0f} s behind"
         self.frame, self.lat, self.lon, self.interval = frame, lat, lon, interval
-        self.state, self.callsigns, self.pending = {}, {}, []
+        self.state, self.callsigns, self.pending = {}, {}, []  # state: icao -> its recent reports (t, pos, vel)
         self.t0 = None
         if replay:
             self.snaps = [json.loads(l) for l in Path(replay).read_text().splitlines() if l.strip()]
@@ -136,8 +169,11 @@ class LiveSource:
             self.rec = open(ROOT / "recordings" / time.strftime("live_%Y%m%d_%H%M%S.jsonl"), "a")
         self.clock_start = time.monotonic()
 
+    def wall(self):
+        return time.monotonic() - self.clock_start  # feed time: when snapshots arrive
+
     def now(self):
-        return time.monotonic() - self.clock_start
+        return self.wall() - RADAR_DELAY  # radar time: the pipeline runs this far behind the feed
 
     def _fetch(self):
         try:
@@ -152,23 +188,7 @@ class LiveSource:
         r = requests.get(ADSBFI.format(lat=self.lat, lon=self.lon, dist=DIST_NM), timeout=20,
                          headers={"User-Agent": "crosscheck-portfolio"})
         r.raise_for_status()
-        j = r.json()
-        now = j["now"] / 1000
-        states = []
-        for a in j.get("ac") or []:
-            try:  # one malformed aircraft is skipped, not the whole snapshot
-                if "lat" not in a or "seen_pos" not in a:
-                    continue
-                ground = a.get("alt_baro") == "ground"
-                alt = a.get("alt_geom", a.get("alt_baro"))
-                alt = None if ground or alt is None else alt * 0.3048            # ft -> m
-                rate = a.get("geom_rate", a.get("baro_rate"))
-                states.append([a["hex"], a.get("flight", ""), None, now - a["seen_pos"], now, a["lon"], a["lat"], alt,
-                               ground, a["gs"] * 0.514444 if "gs" in a else None,  # kt -> m/s
-                               a.get("track"), rate * 0.00508 if rate is not None else None, None, alt])  # ft/min -> m/s
-            except (TypeError, KeyError, AttributeError):
-                continue
-        return {"time": int(now), "states": states, "feed": "adsb.fi"}
+        return adsbfi_snapshot(r.json())
 
     def _fetch_opensky(self):
         box = dict(lamin=self.lat - BOX_DEG, lamax=self.lat + BOX_DEG,
@@ -185,7 +205,7 @@ class LiveSource:
         if self.snaps is not None:
             base = self.snaps[0]["time"]
             for snap in self.snaps:
-                await asyncio.sleep(max(0.0, (snap["time"] - base) - self.now()))
+                await asyncio.sleep(max(0.0, (snap["time"] - base) - self.wall()))
                 self._ingest(snap, base)
             print("replay finished")
             return
@@ -195,7 +215,7 @@ class LiveSource:
                 self.rec.write(json.dumps(snap) + "\n")  # here, not in the thread: a cancelled region never writes
                 self.rec.flush()
                 if self.t0 is None:
-                    self.t0 = snap["time"] - self.now()
+                    self.t0 = snap["time"] - self.wall()
                 self._ingest(snap, self.t0)
             except Exception as e:  # keep serving the last picture; report and retry
                 print(f"live fetch failed: {e}")
@@ -211,19 +231,34 @@ class LiveSource:
                 continue
             icao, cs, tpos, lat, lon, alt, spd, trk, vr = row
             t = tpos - base
-            prev = self.state.get(icao)
-            if prev and prev[0] >= t:
+            reports = self.state.setdefault(icao, [])
+            if reports and reports[-1][0] >= t:
                 continue  # no new position report
             p = self.frame.to_enu(lat, lon, alt)
             h = np.radians(trk)  # true track, clockwise from north
             v = np.array([spd * np.sin(h), spd * np.cos(h), vr or 0.0])
-            self.state[icao] = (t, p, v)
+            reports.append((t, p, v))
             self.callsigns[icao] = cs
             self.pending.append(Claim(t, icao, p.copy()))
 
     def truth(self, t):
-        self.state = {k: s for k, s in self.state.items() if t - s[0] < 300}  # planes gone 5 min are forgotten
-        pts = [p + v * (t - t0) for t0, p, v in self.state.values() if t - t0 < 60]
+        pts = []
+        for k in list(self.state):
+            reps = self.state[k]
+            while len(reps) > 1 and reps[1][0] <= t:
+                reps.pop(0)  # keep the last report at or before t, and the ones after it
+            t0, p0, v0 = reps[0]
+            if t - reps[-1][0] > 300:
+                del self.state[k]  # gone 5 min: forgotten
+            elif t0 > t:
+                continue  # first report still ahead of the radar's clock
+            elif len(reps) > 1 and reps[1][0] - t0 <= 60:
+                t1, p1, v1 = reps[1]
+                h, s = t1 - t0, (t - t0) / (t1 - t0)  # cubic Hermite through both reports and their velocities
+                pts.append((2 * s**3 - 3 * s**2 + 1) * p0 + (s**3 - 2 * s**2 + s) * h * v0
+                           + (3 * s**2 - 2 * s**3) * p1 + (s**3 - s**2) * h * v1)
+            elif t - t0 < 60:
+                pts.append(p0 + v0 * (t - t0))  # newest report (or a long gap follows): straight ahead
         return np.array(pts).reshape(-1, 3)
 
     def claims_until(self, t):
@@ -413,7 +448,7 @@ async def run_region(a, rid, want, radars, clients):
     warm = max(0.0, src.now() - 60.0)
     src.claims_until(warm)  # older broadcasts are dropped, not dumped on the first sweep as a pile of misses
     nxt = {r.id: r.phase + r.period * math.ceil(max(0.0, warm - r.phase) / r.period) for r in radars}
-    next_forget = 0.0
+    next_forget, judge_from = 0.0, None
     try:
         with TrackerProcess(radars) as tp:
             while (a.source == "replay" or want["region"] == rid) and src.now() < getattr(src, "end", math.inf):
@@ -429,7 +464,9 @@ async def run_region(a, rid, want, radars, clients):
                 if exam:
                     claims = exam.apply(claims, t)
                 remember(claims, last_claim, planted)
-                trust.process(claims, tracks)
+                judge_from = t + JUDGE_AFTER if judge_from is None else judge_from
+                if t >= judge_from:  # until then planes are shown, unchecked, while radar tracks form
+                    trust.process(claims, tracks)
                 v = trust.verdicts()
                 if exam:
                     card = dict(exam.score(t, v), seed=seed)
