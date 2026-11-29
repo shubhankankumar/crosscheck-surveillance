@@ -49,6 +49,7 @@ WORLD_EVERY = 90
 RADAR_DELAY = 20.0     # s the live radar picture runs behind the feed (see LiveSource)
 JUDGE_AFTER = 60.0     # s of radar picture before broadcasts are judged: tracks for every plane must form first
 MAX_VIEWERS = 32       # open page connections; each one costs a copy of every frame
+SWITCH_GAP = 5.0       # s between pipeline (re)starts: a script flooding region switches cannot thrash it
 FORGET_AFTER = 600     # s without a report before a plane's memory is dropped
 _token = {"value": None, "exp": 0}
 _last_call, _call_lock = {}, threading.Lock()
@@ -306,7 +307,7 @@ async def world_forever(clients, last):
 # Only our own files, the pinned map library, its CARTO map and Google Fonts; the page can never be framed.
 CSP = ("default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
        "style-src 'self' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
-       "img-src 'self' data: blob: https://*.cartocdn.com; connect-src 'self' ws: wss: https://*.cartocdn.com; "
+       "img-src 'self' data: blob: https://*.cartocdn.com; connect-src 'self' https://*.cartocdn.com; "
        "worker-src blob:; child-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; "
        "frame-ancestors 'none'")
 
@@ -327,7 +328,10 @@ def serve_page(conn, request):
     r.body, r.headers = body, Headers([
         ("Date", r.headers["Date"]), ("Connection", "close"), ("Content-Type", PAGE_FILES[name]),
         ("Content-Length", str(len(body))), ("Cache-Control", "no-cache"),  # never serve an updated page stale
-        ("Content-Security-Policy", CSP), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")])
+        ("Content-Security-Policy", CSP), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
+        ("Strict-Transport-Security", "max-age=31536000"),  # browsers ignore it over plain http (local runs)
+        ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+        ("Cross-Origin-Opener-Policy", "same-origin")])
     return r
 
 
@@ -546,7 +550,10 @@ async def main():
         print("world dots off: add OPENSKY_CLIENT_ID/SECRET to .env")
     async with serve(handler, a.host, a.port, origins=origins, max_size=4096, process_request=serve_page):  # messages are {"region": id}
         print(f"open http://localhost:{a.port}   (source: {a.source})")
+        started = -SWITCH_GAP
         while True:
+            await asyncio.sleep(max(0.0, started + SWITCH_GAP - time.monotonic()))  # latest pick wins after the gap
+            started = time.monotonic()
             try:
                 await run_region(a, want["region"], want, radars, clients)
             except FileNotFoundError:
