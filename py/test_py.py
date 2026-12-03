@@ -169,19 +169,21 @@ def test_world_dots_keep_only_airborne_positions():
     from server import world_dots
     st = [["a", "", None, 0, 0, 1.234, 5.678, 9e3, False],   # flying: kept, rounded
           ["b", "", None, 0, 0, 2.0, 3.0, None, True],        # on the ground: dropped
-          ["c", "", None, 0, 0, None, None, 9e3, False]]      # no position: dropped
+          ["c", "", None, 0, 0, None, None, 9e3, False],      # no position: dropped
+          ["d", "", None, 0, 0, float("nan"), float("inf"), 9e3, False]]  # not a number: dropped (would break JSON)
     assert world_dots(st) == [[1.23, 5.68]] and world_dots(None) == []
 
 
-def test_client_ip_trusts_forwarded_header_only_behind_render():
+def test_client_ip_trusts_only_cloudflare_header_behind_render():
     import os
     from server import client_ip
-    h, peer = {"X-Forwarded-For": "9.9.9.9, 10.0.0.1"}, ("10.0.0.1", 5555)
+    h, peer = {"X-Forwarded-For": "6.6.6.6, 9.9.9.9", "CF-Connecting-IP": "9.9.9.9"}, ("10.0.0.1", 5555)
     old = os.environ.pop("RENDER_EXTERNAL_HOSTNAME", None)
     try:
-        assert client_ip(h, peer) == "10.0.0.1"  # local run: the header is the visitor's own words
+        assert client_ip(h, peer) == "10.0.0.1"  # local run: every header is the visitor's own words
         os.environ["RENDER_EXTERNAL_HOSTNAME"] = "x.onrender.com"
-        assert client_ip(h, peer) == "9.9.9.9" and client_ip({}, peer) == "10.0.0.1"
+        assert client_ip(h, peer) == "9.9.9.9"  # a faked X-Forwarded-For first entry is ignored
+        assert client_ip({"X-Forwarded-For": "6.6.6.6"}, peer) == "?"  # no Cloudflare header: one shared bucket
     finally:
         os.environ.pop("RENDER_EXTERNAL_HOSTNAME", None)
         if old:
