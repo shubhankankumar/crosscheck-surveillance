@@ -173,6 +173,21 @@ def test_world_dots_keep_only_airborne_positions():
     assert world_dots(st) == [[1.23, 5.68]] and world_dots(None) == []
 
 
+def test_client_ip_trusts_forwarded_header_only_behind_render():
+    import os
+    from server import client_ip
+    h, peer = {"X-Forwarded-For": "9.9.9.9, 10.0.0.1"}, ("10.0.0.1", 5555)
+    old = os.environ.pop("RENDER_EXTERNAL_HOSTNAME", None)
+    try:
+        assert client_ip(h, peer) == "10.0.0.1"  # local run: the header is the visitor's own words
+        os.environ["RENDER_EXTERNAL_HOSTNAME"] = "x.onrender.com"
+        assert client_ip(h, peer) == "9.9.9.9" and client_ip({}, peer) == "10.0.0.1"
+    finally:
+        os.environ.pop("RENDER_EXTERNAL_HOSTNAME", None)
+        if old:
+            os.environ["RENDER_EXTERNAL_HOSTNAME"] = old
+
+
 def test_exam_plants_random_fakes_and_marks_honestly():
     from exam import Exam, PER_ROUND, SIZE
     from scenario import Claim
