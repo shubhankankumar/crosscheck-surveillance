@@ -51,6 +51,7 @@ RADAR_DELAY = 20.0     # s the live radar picture runs behind the feed (see Live
 JUDGE_AFTER = 60.0     # s of radar picture before broadcasts are judged: tracks for every plane must form first
 MAX_VIEWERS = 32       # open page connections; each one costs a copy of every frame
 PER_ADDRESS = 4        # connections from one address: a single script cannot take every seat
+BUSY = json.dumps({"busy": PER_ADDRESS})  # told to a refused viewer: the page shows it and retries slowly
 MSG_BURST, MSG_WINDOW = 20, 10.0  # more messages than this in this many seconds is a flood: drop the connection
 LINGER = 30.0          # s a hub keeps running after its last viewer leaves: reloads and switch floods restart nothing
 FORGET_AFTER = 600     # s without a report before a plane's memory is dropped
@@ -572,6 +573,8 @@ async def main():
     async def handler(ws):
         ip = client_ip(ws.request.headers, ws.remote_address)
         if len(viewers) >= MAX_VIEWERS or sum(w.ip == ip for w in viewers) >= PER_ADDRESS:
+            # Render's proxy loses a close frame sent right after the handshake, so say it as a message first.
+            await ws.send(BUSY)
             return await ws.close(1013, "too many viewers")
         ws.ip = ip
         watch(ws, home)

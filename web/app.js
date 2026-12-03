@@ -8,7 +8,7 @@ const state = {
   view: params.get("view") === "alerts" ? "alerts" : "all", sel: params.get("sel"), region: params.get("region"),
   regions: [], frame: null, world: [], hist: new Map(),
   buf: [], at: null, playing: false, events: [], seenEvents: new Set(),  // rewind: at = null means live
-  connected: false, ws: null,
+  connected: false, ws: null, busy: 0,  // busy: refused, the server's per-visitor view limit
 };
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const css = getComputedStyle(document.documentElement);
@@ -240,7 +240,10 @@ function pickRegion(id) {
 function render() {
   const f = shown();
   const st = $("status");
-  if (!state.connected) {
+  if (state.busy) {
+    st.dataset.state = "error";
+    st.textContent = `The site is full: at most ${state.busy} views per visitor. Close another tab; retrying`;
+  } else if (!state.connected) {
     st.dataset.state = f ? "error" : "connecting";
     st.textContent = f ? "Lost the tracker. Reconnecting" : "Connecting to the tracker";
   } else {
@@ -568,6 +571,8 @@ function connect() {
   ws.onmessage = (m) => {
     let msg;
     try { msg = JSON.parse(m.data); } catch { return; }
+    if (msg.busy) { state.busy = Number(msg.busy) || 4; return render(); }
+    state.busy = 0;
     if (msg.world) { state.world = msg.world; return drawWorld(); }
     if (msg.regions) {
       state.regions = msg.regions;
@@ -592,7 +597,7 @@ function connect() {
     state.connected = false;
     state.failed = true;
     render();
-    setTimeout(connect, 2000);
+    setTimeout(connect, state.busy ? 15000 : 2000);  // a full site: knock less often
   };
 }
 
