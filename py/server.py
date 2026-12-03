@@ -49,7 +49,8 @@ WORLD_EVERY = 90
 RADAR_DELAY = 20.0     # s the live radar picture runs behind the feed (see LiveSource)
 JUDGE_AFTER = 60.0     # s of radar picture before broadcasts are judged: tracks for every plane must form first
 MAX_VIEWERS = 32       # open page connections; each one costs a copy of every frame
-SWITCH_GAP = 5.0       # s between pipeline (re)starts: a script flooding region switches cannot thrash it
+PER_ADDRESS = 4        # connections from one address: a single script cannot take every seat
+LINGER = 30.0          # s a hub keeps running after its last viewer leaves: reloads and switch floods restart nothing
 FORGET_AFTER = 600     # s without a report before a plane's memory is dropped
 _token = {"value": None, "exp": 0}
 _last_call, _call_lock = {}, threading.Lock()
@@ -335,6 +336,18 @@ def serve_page(conn, request):
     return r
 
 
+def client_ip(headers, peer):
+    """The visitor's address. Behind Render the connection comes from its proxy, which names the visitor first in
+    X-Forwarded-For (Render staff); anywhere else that header is the visitor's own words, so it is ignored.
+    shortcut: Render appends rather than replaces the header, so a script could fake the first entry; upgrade to
+    the header Render guarantees if it ever documents one."""
+    if os.environ.get("RENDER_EXTERNAL_HOSTNAME"):
+        first = (headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if first:
+            return first
+    return peer[0] if peer else "?"
+
+
 NEAR_SHOWN = 30e3  # a radar return further than this is not "nearby": show no gap
 
 
@@ -429,8 +442,9 @@ def replay_centre(path):
     return float(np.mean([p[0] for p in pts])), float(np.mean([p[1] for p in pts]))
 
 
-async def run_region(a, rid, want, radars, clients):
-    """Run the whole pipeline centred on one region until a viewer asks for another."""
+async def run_region(a, rid, radars, viewers, home):
+    """Run the whole pipeline centred on one region, sending each frame to the viewers watching it, until it has had
+    none for LINGER s (the starting region runs on regardless, so a visitor arriving finds a warm picture)."""
     if a.source == "replay":
         lat, lon = replay_centre(a.file)
         region = {"id": None, "name": "Recording", "lat": lat, "lon": lon}
@@ -454,10 +468,14 @@ async def run_region(a, rid, want, radars, clients):
     warm = max(0.0, src.now() - 60.0)
     src.claims_until(warm)  # older broadcasts are dropped, not dumped on the first sweep as a pile of misses
     nxt = {r.id: r.phase + r.period * math.ceil(max(0.0, warm - r.phase) / r.period) for r in radars}
-    next_forget, judge_from = 0.0, None
+    next_forget, judge_from, seen = 0.0, None, time.monotonic()
     try:
         with TrackerProcess(radars) as tp:
-            while (a.source == "replay" or want["region"] == rid) and src.now() < getattr(src, "end", math.inf):
+            while src.now() < getattr(src, "end", math.inf):
+                if rid == home or rid in viewers.values():
+                    seen = time.monotonic()
+                elif time.monotonic() - seen > LINGER:
+                    break
                 r = min(radars, key=lambda r: nxt[r.id])
                 t = nxt[r.id]
                 nxt[r.id] += r.period
@@ -481,8 +499,10 @@ async def run_region(a, rid, want, radars, clients):
                     trust.forget(t - FORGET_AFTER)
                     for k in [k for k, c in last_claim.items() if t - c[0] > FORGET_AFTER]:
                         del last_claim[k]
-                if clients and not behind:
-                    broadcast(clients, frame_msg(t, frame, radars, tracks, v, src, us, last_claim, planted, region, exam, card))
+                # who watches is read now, after the sleep: a viewer who just switched hub gets no stale frame
+                audience = [ws for ws, r in viewers.items() if r == rid]
+                if audience and not behind:
+                    broadcast(audience, frame_msg(t, frame, radars, tracks, v, src, us, last_claim, planted, region, exam, card))
     finally:
         if task:
             task.cancel()
@@ -513,16 +533,40 @@ async def main():
     if not a.speed > 0 or not a.interval >= 1:
         ap.error("--speed must be above 0 and --interval at least 1 s (adsb.fi allows 1 request per second)")
 
-    radars, clients = default_radars(), set()
-    # shortcut: one region for everyone connected (any viewer's pick moves all), fine for a single-user demo
-    want, world = {"region": a.region}, {"msg": None}
+    radars, world = default_radars(), {"msg": None}
+    viewers, pipes = {}, {}  # open connection -> the hub it watches; hub -> its running pipeline
+    home = None if a.source == "replay" else a.region  # replay has one picture, which everyone watches
+    stop = asyncio.get_running_loop().create_future()  # set if the server cannot go on (tracker not built)
     hello = json.dumps({"regions": [{"id": k, "name": n, "area": ar} for k, (n, _, _, ar) in REGIONS.items()]
                         if a.source != "replay" else []})
 
+    async def keep_running(rid):
+        """One hub's pipeline, restarted while anyone watches it (sim hours end, a bad scan); gone once nobody does."""
+        try:
+            while rid == home or rid in viewers.values():
+                try:
+                    await run_region(a, rid, radars, viewers, home)
+                except FileNotFoundError as e:
+                    if not stop.done():
+                        stop.set_exception(e)  # tracker not built: restarting cannot help
+                    return
+                except Exception as e:  # one bad scan must not take the page down: log it and restart the pipeline
+                    print(f"pipeline {rid} stopped ({e!r}), restarting in 2 s")
+                    await asyncio.sleep(2)
+        finally:
+            del pipes[rid]
+
+    def watch(ws, rid):
+        viewers[ws] = rid
+        if rid not in pipes:  # at most one pipeline per hub, however many watch it
+            pipes[rid] = asyncio.create_task(keep_running(rid))
+
     async def handler(ws):
-        if len(clients) >= MAX_VIEWERS:
+        ip = client_ip(ws.request.headers, ws.remote_address)
+        if len(viewers) >= MAX_VIEWERS or sum(w.ip == ip for w in viewers) >= PER_ADDRESS:
             return await ws.close(1013, "too many viewers")
-        clients.add(ws)
+        ws.ip = ip
+        watch(ws, home)
         try:
             await ws.send(hello)
             if world["msg"]:
@@ -532,36 +576,28 @@ async def main():
                     rid = json.loads(m).get("region")
                 except (ValueError, AttributeError):
                     continue
-                if isinstance(rid, str) and rid in REGIONS:  # only known hubs: the browser never picks coordinates
-                    want["region"] = rid
+                # only known hubs (the browser never picks coordinates), and only this viewer moves
+                if a.source != "replay" and isinstance(rid, str) and rid in REGIONS:
+                    watch(ws, rid)
         finally:
-            clients.discard(ws)
+            viewers.pop(ws, None)
 
-    # Browsers send the page's origin with every WebSocket. Only our own page may connect: any other website
-    # open in the same browser could otherwise read the feed and switch regions. A non-browser sends no Origin.
+    # Browsers send the page's origin with every WebSocket, and connections without one are refused. Only our own
+    # page may connect from a browser: any other website open in it could otherwise read the feed. A script can
+    # claim any Origin, so this stops other websites, not scripts; PER_ADDRESS and MAX_VIEWERS bound those.
     hosts = {"localhost", "127.0.0.1", "[::1]"} | ({a.host} if a.host not in ("0.0.0.0", "::") else set())
     origins = [f"http://{h}:{a.port}" for h in sorted(hosts)]
     if os.environ.get("RENDER_EXTERNAL_HOSTNAME"):  # set by Render to the public name, e.g. crosscheck.onrender.com
         origins.append(f"https://{os.environ['RENDER_EXTERNAL_HOSTNAME']}")
     asyncio.create_task(prune_forever())
     if a.source == "live" and os.environ.get("OPENSKY_CLIENT_ID"):
-        asyncio.create_task(world_forever(clients, world))
+        asyncio.create_task(world_forever(viewers, world))
     elif a.source == "live":
         print("world dots off: add OPENSKY_CLIENT_ID/SECRET to .env")
     async with serve(handler, a.host, a.port, origins=origins, max_size=4096, process_request=serve_page):  # messages are {"region": id}
         print(f"open http://localhost:{a.port}   (source: {a.source})")
-        started = -SWITCH_GAP
-        while True:
-            await asyncio.sleep(max(0.0, started + SWITCH_GAP - time.monotonic()))  # latest pick wins after the gap
-            started = time.monotonic()
-            try:
-                await run_region(a, want["region"], want, radars, clients)
-            except FileNotFoundError:
-                raise  # tracker not built: restarting cannot help
-            except Exception as e:  # one bad scan must not take the page down: log it and restart the pipeline
-                print(f"pipeline stopped ({e!r}), restarting in 2 s")
-                await asyncio.sleep(2)
-
+        pipes[home] = asyncio.create_task(keep_running(home))
+        await stop
 
 if __name__ == "__main__":
     # In a container this is process 1, which ignores a stop request by default: treat it like Ctrl+C.

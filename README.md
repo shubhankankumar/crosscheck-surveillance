@@ -125,12 +125,12 @@ what radar sees and every aircraft's broadcast position, coloured by verdict: **
 agrees), **Unconfirmed** (out of radar range or not yet matched), **Planted** (fakes we added on
 purpose; the detector never sees this answer key) and **False alarm** (a real plane wrongly flagged).
 Pick a hub in the top bar (USA: Washington, New York, Atlanta, Chicago, Dallas, Los Angeles; Europe: London, Paris, Amsterdam, Frankfurt);
-the server re-centres the whole pipeline. `?region=`, `?view=alerts` and `?sel=<icao>` are kept in the URL.
+each viewer gets their own hub (the server runs one pipeline per hub being watched, and stops it 30 s after its last viewer leaves). `?region=`, `?view=alerts` and `?sel=<icao>` are kept in the URL.
 
 - **Live mode** polls [adsb.fi](https://adsb.fi) open data every 5 s (their limit is 1 request per
   second; personal, non-commercial use, credit shown on the page) and falls back to OpenSky if it
   fails (put `OPENSKY_CLIENT_ID` / `OPENSKY_CLIENT_SECRET` in `.env`, see `.env.example`, for 4,000 credits a day). Only the hub being
-  watched is fetched, so more hubs cost no extra requests. Every snapshot is recorded to `recordings/`;
+  watched is fetched; several hubs open at once share adsb.fi's one request per second, so each updates less often. Every snapshot is recorded to `recordings/`;
   `live_*` recordings older than 24 h are deleted automatically (rename one to keep it).
   Only aircraft that broadcast their own position are shown and checked (MLAT positions are not claims).
   The radar picture runs 20 s behind the feed (labelled on the page), and planes are judged after the
@@ -147,8 +147,9 @@ the server re-centres the whole pipeline. `?region=`, `?view=alerts` and `?sel=<
 
 ## Hardening and speed
 - **Only this page can use the live feed.** The WebSocket checks the browser's `Origin`, so another
-  website open in the same browser cannot read the air picture or switch regions; messages over 4 KB
-  are refused and at most 32 viewers connect. The page is served with a Content-Security-Policy, and
+  website open in the same browser cannot read the air picture; messages over 4 KB are refused. A script
+  can fake an `Origin`, so at most 32 viewers connect, at most 4 from one address, and a viewer's hub
+  choice moves only their own picture. The page is served with a Content-Security-Policy, and
   the map library loads only if its hash matches the pinned release (Subresource Integrity).
   Viewing from another machine needs `--host <that address>`, which is then allowed too.
 - **Network data is untrusted.** Every aircraft from adsb.fi, OpenSky or a recording is checked
