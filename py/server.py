@@ -15,6 +15,7 @@ import secrets
 import signal
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +51,7 @@ RADAR_DELAY = 20.0     # s the live radar picture runs behind the feed (see Live
 JUDGE_AFTER = 60.0     # s of radar picture before broadcasts are judged: tracks for every plane must form first
 MAX_VIEWERS = 32       # open page connections; each one costs a copy of every frame
 PER_ADDRESS = 4        # connections from one address: a single script cannot take every seat
+MSG_BURST, MSG_WINDOW = 20, 10.0  # more messages than this in this many seconds is a flood: drop the connection
 LINGER = 30.0          # s a hub keeps running after its last viewer leaves: reloads and switch floods restart nothing
 FORGET_AFTER = 600     # s without a report before a plane's memory is dropped
 _token = {"value": None, "exp": 0}
@@ -284,7 +286,7 @@ def opensky_auth():
 def world_dots(states):
     """Airborne aircraft as [lon, lat] pairs, rounded to ~1 km: display only, never tracked."""
     return [[round(s[5], 2), round(s[6], 2)] for s in states or []
-            if s[5] is not None and s[6] is not None and not s[8]]
+            if s[5] is not None and s[6] is not None and math.isfinite(s[5]) and math.isfinite(s[6]) and not s[8]]
 
 
 async def world_forever(clients, last):
@@ -298,7 +300,7 @@ async def world_forever(clients, last):
                 print(f"world dots paused {wait // 60} min: OpenSky credits used up")
             else:
                 r.raise_for_status()
-                last["msg"] = json.dumps({"world": world_dots(r.json().get("states"))}, separators=(",", ":"))
+                last["msg"] = json.dumps({"world": world_dots(r.json().get("states"))}, separators=(",", ":"), allow_nan=False)
                 broadcast(clients, last["msg"])
         except Exception as e:  # dots are decoration: keep the regional picture running
             print(f"world dots fetch failed: {e}")
@@ -318,33 +320,39 @@ PAGE_FILES = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascri
               "app.css": "text/css", "base.css": "text/css", "tokens.css": "text/css"}
 
 
-def serve_page(conn, request):
-    if request.path == "/ws":
-        return None  # carry on with the WebSocket handshake
-    name = request.path.split("?")[0].lstrip("/") or "index.html"
-    if name not in PAGE_FILES:  # a fixed list: no path from the browser ever reaches the disk
-        return conn.respond(404, "not found\n")
-    body = (ROOT / "web" / name).read_bytes()  # read each time, so an edited page shows on reload
-    r = conn.respond(200, "")
+def respond(conn, status, body, ctype):
+    """Every plain HTTP answer, error pages too, carries the same protective headers."""
+    r = conn.respond(status, "")
     r.body, r.headers = body, Headers([
-        ("Date", r.headers["Date"]), ("Connection", "close"), ("Content-Type", PAGE_FILES[name]),
+        ("Date", r.headers["Date"]), ("Connection", "close"), ("Content-Type", ctype),
         ("Content-Length", str(len(body))), ("Cache-Control", "no-cache"),  # never serve an updated page stale
         ("Content-Security-Policy", CSP), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
-        ("Strict-Transport-Security", "max-age=31536000"),  # browsers ignore it over plain http (local runs)
-        ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
-        ("Cross-Origin-Opener-Policy", "same-origin")])
+        ("Strict-Transport-Security", "max-age=31536000; includeSubDomains"),  # ignored over plain http (local runs)
+        ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"), ("X-Frame-Options", "DENY"),
+        ("Cross-Origin-Opener-Policy", "same-origin"), ("Cross-Origin-Resource-Policy", "same-origin")]
+        + ([("Allow", "GET, HEAD")] if status == 405 else []))
     return r
 
 
+def serve_page(conn, request):
+    if request.path == "/ws":
+        return None  # carry on with the WebSocket handshake (websockets itself accepts only GET there)
+    if request.method not in ("GET", "HEAD"):  # nothing here takes input over plain HTTP
+        return respond(conn, 405, b"method not allowed\n", "text/plain; charset=utf-8")
+    name = request.path.split("?")[0].lstrip("/") or "index.html"
+    if name not in PAGE_FILES:  # a fixed list: no path from the browser ever reaches the disk
+        return respond(conn, 404, b"not found\n", "text/plain; charset=utf-8")
+    return respond(conn, 200, (ROOT / "web" / name).read_bytes(), PAGE_FILES[name])  # read each time: edits show on reload
+
+
 def client_ip(headers, peer):
-    """The visitor's address. Behind Render the connection comes from its proxy, which names the visitor first in
-    X-Forwarded-For (Render staff); anywhere else that header is the visitor's own words, so it is ignored.
-    shortcut: Render appends rather than replaces the header, so a script could fake the first entry; upgrade to
-    the header Render guarantees if it ever documents one."""
+    """The visitor's address. Render sits behind Cloudflare, which overwrites CF-Connecting-IP with the address it
+    really saw; X-Forwarded-For is never used, since Render keeps whatever the visitor put in it. Anywhere else every
+    such header is the visitor's own words, so only the socket's peer counts.
+    shortcut: trusts Cloudflare to be in front of Render; if Render ever drops Cloudflare, every visitor shares the
+    fallback "?" bucket (fails closed: PER_ADDRESS then caps everyone together, not no one)."""
     if os.environ.get("RENDER_EXTERNAL_HOSTNAME"):
-        first = (headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-        if first:
-            return first
+        return (headers.get("CF-Connecting-IP") or "?").strip()
     return peer[0] if peer else "?"
 
 
@@ -571,10 +579,14 @@ async def main():
             await ws.send(hello)
             if world["msg"]:
                 await ws.send(world["msg"])
+            recent = deque(maxlen=MSG_BURST)
             async for m in ws:
+                recent.append(time.monotonic())
+                if len(recent) == MSG_BURST and recent[-1] - recent[0] < MSG_WINDOW:
+                    return await ws.close(1008, "too many messages")
                 try:
                     rid = json.loads(m).get("region")
-                except (ValueError, AttributeError):
+                except (ValueError, AttributeError, RecursionError):  # bad JSON, not an object, nested too deep
                     continue
                 # only known hubs (the browser never picks coordinates), and only this viewer moves
                 if a.source != "replay" and isinstance(rid, str) and rid in REGIONS:
@@ -587,14 +599,15 @@ async def main():
     # claim any Origin, so this stops other websites, not scripts; PER_ADDRESS and MAX_VIEWERS bound those.
     hosts = {"localhost", "127.0.0.1", "[::1]"} | ({a.host} if a.host not in ("0.0.0.0", "::") else set())
     origins = [f"http://{h}:{a.port}" for h in sorted(hosts)]
-    if os.environ.get("RENDER_EXTERNAL_HOSTNAME"):  # set by Render to the public name, e.g. crosscheck.onrender.com
-        origins.append(f"https://{os.environ['RENDER_EXTERNAL_HOSTNAME']}")
+    if os.environ.get("RENDER_EXTERNAL_HOSTNAME"):  # set by Render to the public name: only the public page may connect
+        origins = [f"https://{os.environ['RENDER_EXTERNAL_HOSTNAME']}"]
     asyncio.create_task(prune_forever())
     if a.source == "live" and os.environ.get("OPENSKY_CLIENT_ID"):
         asyncio.create_task(world_forever(viewers, world))
     elif a.source == "live":
         print("world dots off: add OPENSKY_CLIENT_ID/SECRET to .env")
-    async with serve(handler, a.host, a.port, origins=origins, max_size=4096, process_request=serve_page):  # messages are {"region": id}
+    async with serve(handler, a.host, a.port, origins=origins, max_size=4096, max_queue=4,
+                     process_request=serve_page, server_header=None):  # messages are {"region": id}
         print(f"open http://localhost:{a.port}   (source: {a.source})")
         pipes[home] = asyncio.create_task(keep_running(home))
         await stop

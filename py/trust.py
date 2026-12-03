@@ -9,6 +9,7 @@ score maps to a trust probability. Claims outside radar coverage are
 "unverifiable" and leave the score untouched.
 """
 import math
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -25,6 +26,7 @@ ALERT_BELOW = 0.2                             # trust probability that raises an
 GRACE = 25.0                                  # s after entering coverage before misses count
 # Silent this long, the radar has lost the plane too (and our simulated radars only see what the feed reports):
 # when it speaks again it gets the same grace as a plane entering cover, while the radar picks it up again.
+HISTORY_N = 2000                              # trust points kept per identity (~1-3 h of reports)
 REACQUIRE = 60.0
 NEAR_TRACK = 15e3                             # unclaimed track this close => "offset", else "ghost"
 # Bias test: GPS noise points a new way every report, a drag always points the same way. Averaging the last
@@ -101,7 +103,7 @@ class Identity:
     bias_d2: float = 0.0                      # chi-square of the mean residual (0 until BIAS_N reports)
     bias_m: float = 0.0                       # size of the mean horizontal residual (m)
     alert_t: float = np.nan  # first time an alert was raised
-    history: list = field(default_factory=list)
+    history: deque = field(default_factory=lambda: deque(maxlen=HISTORY_N))  # (t, trust); bounded for long flights
 
     @property
     def trust(self):
