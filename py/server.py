@@ -45,6 +45,7 @@ REGIONS = {
     "ams": ("Amsterdam", 52.31, 4.76, "Europe"), "fra": ("Frankfurt", 50.03, 8.57, "Europe"),
 }
 KEEP_HOURS = 24  # live recordings older than this are deleted (rename one to keep it)
+REC_EVERY = 3600.0  # s before a new recording file: one still being written never looks old, so would never be deleted
 # A whole-world OpenSky call costs 4 credits; 4000/day allows one every 86 s, so 90 s leaves room for fallbacks.
 WORLD_EVERY = 90
 RADAR_DELAY = 20.0     # s the live radar picture runs behind the feed (see LiveSource)
@@ -170,8 +171,20 @@ class LiveSource:
         else:
             self.snaps = None
             (ROOT / "recordings").mkdir(exist_ok=True)
-            self.rec = open(ROOT / "recordings" / time.strftime("live_%Y%m%d_%H%M%S.jsonl"), "a")
+            self._open_rec()
         self.clock_start = time.monotonic()
+
+    def _open_rec(self):
+        self.rec = open(ROOT / "recordings" / time.strftime("live_%Y%m%d_%H%M%S.jsonl"), "a")
+        self.rec_start = time.monotonic()
+
+    def _record(self, snap):
+        if time.monotonic() - self.rec_start > REC_EVERY:
+            old = self.rec
+            self._open_rec()
+            old.close()
+        self.rec.write(json.dumps(snap) + "\n")
+        self.rec.flush()
 
     def wall(self):
         return time.monotonic() - self.clock_start  # feed time: when snapshots arrive
@@ -216,11 +229,10 @@ class LiveSource:
         while True:
             try:
                 snap = await asyncio.to_thread(self._fetch)
-                self.rec.write(json.dumps(snap) + "\n")  # here, not in the thread: a cancelled region never writes
-                self.rec.flush()
                 if self.t0 is None:
                     self.t0 = snap["time"] - self.wall()
                 self._ingest(snap, self.t0)
+                self._record(snap)  # last, so a full disk cannot stop the picture; not in the thread: a cancelled region never writes
             except Exception as e:  # keep serving the last picture; report and retry
                 print(f"live fetch failed: {e}")
             await asyncio.sleep(self.interval)
@@ -309,8 +321,10 @@ async def world_forever(clients, last):
 
 
 # Only our own files, the pinned map library, its CARTO map and Google Fonts; the page can never be framed.
-CSP = ("default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; "
-       "style-src 'self' https://cdn.jsdelivr.net https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+# The library's exact folder, not all of jsdelivr: that serves every npm package, so anyone's script.
+MAPLIBRE = "https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/"  # same version as web/index.html
+CSP = (f"default-src 'self'; script-src 'self' {MAPLIBRE}; "
+       f"style-src 'self' {MAPLIBRE} https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
        "img-src 'self' data: blob: https://*.cartocdn.com; connect-src 'self' https://*.cartocdn.com; "
        "worker-src blob:; child-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'; "
        "frame-ancestors 'none'")
@@ -604,9 +618,9 @@ async def main():
     origins = [f"http://{h}:{a.port}" for h in sorted(hosts)]
     if os.environ.get("RENDER_EXTERNAL_HOSTNAME"):  # set by Render to the public name: only the public page may connect
         origins = [f"https://{os.environ['RENDER_EXTERNAL_HOSTNAME']}"]
-    asyncio.create_task(prune_forever())
+    background = [asyncio.create_task(prune_forever())]  # kept: asyncio may drop a task nothing refers to
     if a.source == "live" and os.environ.get("OPENSKY_CLIENT_ID"):
-        asyncio.create_task(world_forever(viewers, world))
+        background.append(asyncio.create_task(world_forever(viewers, world)))
     elif a.source == "live":
         print("world dots off: add OPENSKY_CLIENT_ID/SECRET to .env")
     async with serve(handler, a.host, a.port, origins=origins, max_size=4096, max_queue=4,
