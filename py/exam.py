@@ -18,6 +18,7 @@ LIFE = (150.0, 360.0)  # s an attack lasts
 LATE = 30.0            # s after an attack ends that a catch still counts
 SIZE = {"ghost": (500.0, 10e3), "offset": (50.0, 5e3), "clone": (5e3, 60e3)}  # metres, log-uniform
 SETTLE = 30.0          # s a real plane must have been broadcasting before it can be a victim
+FORGET = 600.0         # s of silence before a real plane is dropped from the victim list
 
 
 class Exam:
@@ -25,6 +26,7 @@ class Exam:
         self.covered, self.rng, self.names = covered, rng, names  # names: icao -> callsign, shared with the source
         self.next_round, self.round = None, 0
         self.queue, self.attacks, self.extra = [], [], []
+        self.latest = {}                     # attacked icao -> its newest attack (a live run lasts days: no list scans)
         self.seen = {}                       # real icao -> (first t, last t, last claimed pos)
         self.false, self.checked = set(), set()
 
@@ -54,6 +56,7 @@ class Exam:
 
     def _plan(self, t):
         self.round += 1
+        self.seen = {k: s for k, s in self.seen.items() if t - s[1] < FORGET}
         n = int(self.rng.integers(PER_ROUND[0], PER_ROUND[1] + 1))
         for _ in range(n):
             self.queue.append({"kind": str(self.rng.choice(list(SIZE))), "start": t + self.rng.uniform(10, ROUND - 240)})
@@ -77,6 +80,7 @@ class Exam:
             a["icao"] = f"F{a['id']:05X}"
             self.names[a["icao"]] = f"GHOST{a['id']:02d}"
         self.attacks.append(a)
+        self.latest[a["icao"]] = a
         return True
 
     def _hit(self, a, c):
@@ -92,7 +96,6 @@ class Exam:
     # ---------- marking ----------
     def score(self, t, verdicts):
         """Mark each attack caught or missed, and count false alarms on real planes. Returns the scorecard."""
-        attacked = {a["icao"] for a in self.attacks}
         for a in self.attacks:
             if a["status"] != "active":
                 continue
@@ -102,7 +105,7 @@ class Exam:
             elif t > a["end"] + LATE:
                 a["status"] = "missed"
         for icao, v in verdicts.items():
-            if icao in attacked or v["trust"] is None:
+            if icao in self.latest or v["trust"] is None:
                 continue
             self.checked.add(icao)
             if v["alert"]:
@@ -121,4 +124,5 @@ class Exam:
 
     def status(self, icao):
         """'active' | 'caught' | 'missed' for an attacked identity, else None."""
-        return next((a["status"] for a in reversed(self.attacks) if a["icao"] == icao), None)
+        a = self.latest.get(icao)
+        return a and a["status"]

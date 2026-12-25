@@ -165,6 +165,41 @@ def test_prune_deletes_only_old_live_recordings():
         assert not old.exists() and new.exists() and sample.exists()
 
 
+def test_live_recording_rotates_and_a_full_disk_keeps_the_picture():
+    import asyncio, contextlib, tempfile
+    from pathlib import Path
+    import server
+    snap = {"time": 1000, "states": [["abc123", "T1", None, 995.0, 1000, -77.0, 38.9, 3000.0, False, 200.0, 90.0, 1.5, None, 3050.0]]}
+
+    async def poll_once(src):
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(src.run(), 0.5)
+    with tempfile.TemporaryDirectory() as d:
+        real, server.ROOT = server.ROOT, Path(d)
+        try:
+            src = server.LiveSource(LocalFrame(38.85, -77.04, 0.0), 38.85, -77.04, 60)
+            src._fetch = lambda: snap
+            first = src.rec
+            src._record(snap)
+            assert src.rec is first
+            src.rec_start -= server.REC_EVERY + 1
+            src._record(snap)
+            assert first.closed and src.rec is not first and not src.rec.closed
+            src.rec.close()  # every write now fails, as on a full disk
+            asyncio.run(poll_once(src))
+            assert "abc123" in src.state and len(src.pending) == 1
+        finally:
+            server.ROOT = real
+
+
+def test_csp_allows_only_the_map_library_the_page_loads():
+    import re, server
+    page = (server.ROOT / "web" / "index.html").read_text(encoding="utf-8")
+    urls = re.findall(r'https://cdn\.jsdelivr\.net/[^"]+', page)
+    assert len(urls) == 2 and all(u.startswith(server.MAPLIBRE) for u in urls), urls
+    assert server.CSP.count("cdn.jsdelivr.net") == server.CSP.count(server.MAPLIBRE) == 2
+
+
 def test_world_dots_keep_only_airborne_positions():
     from server import world_dots
     st = [["a", "", None, 0, 0, 1.234, 5.678, 9e3, False],   # flying: kept, rounded
@@ -219,6 +254,10 @@ def test_exam_plants_random_fakes_and_marks_honestly():
     assert ex.status(a0["icao"]) == "caught" and a0["after"] == 12 and ex.status(a1["icao"]) == "missed"
     assert card["caught"] >= 1 and card["missed"] >= 1 and card["planted"] == len(ex.attacks)
     assert ("R29" in ex.false) == ("R29" not in {a["icao"] for a in ex.attacks})
+    for ic in real:  # same answer as searching the whole list, newest first
+        assert ex.status(ic) == next((a["status"] for a in reversed(ex.attacks) if a["icao"] == ic), None)
+    ex.apply([Claim(5000.0, "NEW", np.zeros(3))], 5000.0)  # a new round forgets planes silent for 10 min
+    assert set(ex.seen) == {"NEW"}
 
 
 def test_frame_msg_builds_with_tracks_and_verdicts():
